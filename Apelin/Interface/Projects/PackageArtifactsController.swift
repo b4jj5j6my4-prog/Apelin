@@ -214,7 +214,7 @@ private final class PackageArtifactDetailsController: FormTableController {
         guard !installing, !finished, artifact.available, !incompatibleArchitecture else { return }
         if installRequestID != nil { install(); return }
         let message = "\(artifact.filename)\n\(artifact.packageID)\n\(artifact.version) — \(artifact.architecture)\n\(artifact.digest)\n\n" + String(localized: "Only this package will be installed. Its maintainer scripts may run. This does not verify runtime behavior.")
-        presentConfirmation(title: "Install This Package?", message: "\(message)", confirmTitle: "Install") { [weak self] in
+        presentConfirmation(title: "Install This Package?", message: message, confirmTitle: "Install") { [weak self] in
             guard let self else { return }
             if installRequestID == nil { installRequestID = UUID().uuidString.lowercased() }
             install()

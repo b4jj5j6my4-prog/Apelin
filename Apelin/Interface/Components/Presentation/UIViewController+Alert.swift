@@ -31,10 +31,19 @@ extension UIViewController {
         cancelTitle: String.LocalizationValue = "Cancel", confirmTitle: String.LocalizationValue = "Confirm",
         destructive: Bool = false, onConfirm: @escaping () -> Void,
     ) {
-        let messageText = String(localized: message)
+        presentConfirmation(title: title, message: String(localized: message), cancelTitle: cancelTitle, confirmTitle: confirmTitle, destructive: destructive, onConfirm: onConfirm)
+    }
+
+    /// Already-rendered dynamic data is not a localization format string.
+    @_disfavoredOverload
+    func presentConfirmation(
+        title: String.LocalizationValue, message: String,
+        cancelTitle: String.LocalizationValue = "Cancel", confirmTitle: String.LocalizationValue = "Confirm",
+        destructive: Bool = false, onConfirm: @escaping () -> Void,
+    ) {
         let alert = UIAlertController(
             title: String(localized: title),
-            message: messageText.isEmpty ? nil : messageText,
+            message: message.isEmpty ? nil : message,
             preferredStyle: .alert,
         )
         alert.addAction(UIAlertAction(title: String(localized: cancelTitle), style: .cancel))
