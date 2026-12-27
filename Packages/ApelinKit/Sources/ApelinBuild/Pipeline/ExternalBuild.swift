@@ -274,9 +274,17 @@ enum ExternalBuild {
     }
 
     private static func openDirectoryIfPresent(_ url: URL) throws -> Int32? {
+        guard url.isFileURL, url.path.hasPrefix("/"), !CanonicalPath.containsNUL(url.path),
+              !url.pathComponents.contains("..") else {
+            throw Failure(category: "artifactDiscovery", description: "artifact directory must be an absolute path without parent traversal")
+        }
         var fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(.EIO) }
-        for component in url.standardizedFileURL.pathComponents where component != "/" {
+        // The callers pass lexical paths with validated components. Foundation's
+        // standardizedFileURL can turn /private/tmp back into the /tmp symlink on
+        // Darwin, undoing realpath and making O_NOFOLLOW reject a valid root.
+        // Do not resolve links here: project-controlled symlinks must still fail.
+        for component in url.pathComponents where component != "/" {
             let next = openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             let savedErrno = errno
             close(fd)
@@ -291,7 +299,7 @@ enum ExternalBuild {
         // The project root itself may have a platform alias (/var -> /private/var); resolve it once.
         guard let root = CanonicalPath.resolve(inputs.projectRoot.path), let work = CanonicalPath.resolve(packages.deletingLastPathComponent().path) else { throw POSIXError(.ENOENT) }
         let directories = [URL(fileURLWithPath: work).appendingPathComponent("package")] + inputs.declaration.artifactDirectories.map {
-            URL(fileURLWithPath: root).appendingPathComponent($0).standardizedFileURL
+            $0.split(separator: "/").filter { $0 != "." }.reduce(URL(fileURLWithPath: root)) { $0.appendingPathComponent(String($1)) }
         }
         var seen = Set<String>()
         return directories.filter { seen.insert($0.path).inserted }
@@ -301,7 +309,6 @@ enum ExternalBuild {
         var result: [String: String] = [:]
         for directory in directories {
             // Missing output roots before a command are normal; existing symlinks are not.
-            let directory = directory.standardizedFileURL
             guard let fd = try openDirectoryIfPresent(directory) else { continue }
             defer { close(fd) }
             try walk(fd, path: directory.path, patterns: patterns, result: &result, cancellation: cancellation)

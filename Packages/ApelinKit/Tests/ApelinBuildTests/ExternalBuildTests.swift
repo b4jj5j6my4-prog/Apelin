@@ -354,6 +354,19 @@ final class ExternalBuildTests: XCTestCase {
         XCTAssertEqual(record.architecture, "iphoneos-arm64")
     }
 
+    func testCanonicalTemporaryRootIsNotRewrittenToSystemAlias() throws {
+        let directory = scratch.appendingPathComponent("canonical 输出")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let deb = try package(.roothide)
+        try FileManager.default.copyItem(at: deb, to: directory.appendingPathComponent("sample.deb"))
+        let discovered = try ExternalBuild.snapshot([directory], patterns: ["*.deb"], cancellation: BuildCancellation())
+        XCTAssertEqual(discovered.count, 1)
+        XCTAssertEqual(discovered[directory.appendingPathComponent("sample.deb").path], try CanonicalJSON.sha256Tag(Data(contentsOf: deb)))
+        // Foundation may standardize /private/tmp to /tmp. This assertion exercises
+        // the real canonical path while the existing link-escape tests stay strict.
+        XCTAssertEqual(CanonicalPath.resolve(directory.path), directory.path)
+    }
+
     func testDiscoveryRejectsSymbolicFilesAndRoots() throws {
         let a = try package(.roothide)
         for script in [

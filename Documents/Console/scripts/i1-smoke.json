@@ -40,9 +40,18 @@
      "request": {"path": "${hello.response.installRoot}/var/lib/dpkg/status"}},
     {"op": "expect", "request": {"step": "refused", "errorCode": "denied"}},
 
+    {"op": "artifactImport", "label": "artifact", "request": {"path": "console/apelin-smoke_1.0_all.deb"}},
+    {"op": "expect", "request": {"step": "artifact", "path": "response.sourceCategory", "equals": "manualImport"}},
+    {"op": "expect", "request": {"step": "artifact", "path": "response.buildID", "exists": false}},
+    {"op": "artifactInspect", "label": "inspected", "request": {"artifactID": "${artifact.response.artifactID}"}},
+    {"op": "expect", "request": {"step": "inspected", "path": "response.packageID", "equals": "com.example.apelin-smoke"}},
+    {"op": "expect", "request": {"step": "inspected", "path": "response.digest", "equals": "${artifact.response.digest}"}},
+    {"op": "artifactList", "label": "artifacts"},
+    {"op": "expect", "request": {"step": "artifacts", "path": "response.artifacts.0.artifactID", "exists": true}},
+
     {"op": "installPackage", "label": "install", "timeoutSeconds": 300,
-     "request": {"artifactID": "file:console/apelin-smoke_1.0_all.deb",
-                 "digest": "282c2829cf1f5ffca8a11b4eb2e26f3d8ef0002b454efdc7fc46376c564a107d"}},
+     "request": {"artifactID": "${inspected.response.artifactID}",
+                 "digest": "${inspected.response.digest}"}},
     {"op": "expect", "request": {"step": "install", "state": "succeeded"}},
     {"op": "expect", "request": {"step": "install", "path": "lastEvent.payload.result.packageID", "equals": "com.example.apelin-smoke"}},
 

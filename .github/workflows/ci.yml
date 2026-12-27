@@ -53,7 +53,35 @@ jobs:
           echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
 
       - name: Run host tests
-        run: make harness SWIFTPM_SCRATCH="$RUNNER_TEMP/apelin-spm"
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          make harness SWIFTPM_SCRATCH="$RUNNER_TEMP/apelin-spm" 2>&1 | tee "$RUNNER_TEMP/apelin-host-tests.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            python3 - "$RUNNER_TEMP/apelin-host-tests.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]|\x1b\]8;.*?(?:\x1b\\|\x07)')
+          lines = [ansi.sub('', line) for line in Path(sys.argv[1]).read_text(errors='replace').splitlines()]
+          failures = [line for line in lines if 'error:' in line or 'failed -' in line or 'failed (' in line]
+          for line in failures[:30]:
+              text = line.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print('::error title=Host test failure::' + text)
+          PY
+          fi
+          exit "$status"
+
+      - name: Keep host test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-tests-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apelin-host-tests.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The vphones run iOS 26 and 27, where `Data` through an @objc thunk costs
   # nothing; on an older Foundation unpacking a toolchain ran out of memory.

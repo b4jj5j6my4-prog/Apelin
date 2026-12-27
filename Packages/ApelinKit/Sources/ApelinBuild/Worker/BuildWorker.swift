@@ -219,7 +219,7 @@ public final class BuildWorker: @unchecked Sendable {
             emit(taskID, TaskEvent.stateKind, payload)
         }
         let emitTerminal: @Sendable (TaskState, String) -> Void = { terminal(.object(["state": .string($0.rawValue), "message": .string($1)])) }
-        let thread = Thread { [self] in
+        let thread = Thread {
             do {
                 let records = try build(reporter, cancellation)
                 emit(taskID, "artifactDiscovery", .object([

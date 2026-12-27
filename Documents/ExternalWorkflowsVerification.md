@@ -19,7 +19,7 @@
 | Packages/ApelinAgent/Tests/StaticChecks/test_artifact_contracts.py | 12/12 通过 | 仅源码契约断言，不能证明 RPC 或安装行为 |
 | git diff --check 普通命令 | 阻塞 | 本机 shell Git 对工作区路径解析失败；专用 git_status 正常，另做 UTF-8、空白与冲突标记检查 |
 
-新增和修改的 Swift XCTest／Testing 与 SessionHost harness **都未执行**。缺少 Xcode 和适用 Swift 构建环境，不安装或搜索其他编译器来冒充该应用构建能力。
+本机没有执行 Swift XCTest／Testing 或 SessionHost harness。后续 GitHub CI #1（提交 6277166）已实际编译 ApelinKit，并运行其测试：独立导入 5 项、内部 MacPipeline 7 项、Protocol 24 项、Git 54 项、Environment 75 项、Core 9 项均通过。ExternalBuildDeclaration 的负向辅助函数在预期异常时被 XCTUnwrap 额外记录失败；外部构建被 standardizedFileURL 将真实临时路径重写为系统别名后误拒绝；Console 缺少 3 个新增操作的场景覆盖。已据日志修复，修复后结果仍须再次 CI 确认。Agent、SessionHost、UIKit 与应用打包尚未由这次失败运行验证；打包及旧系统两个任务没有获得 GitHub 运行器。
 
 ## 已写入的行为覆盖（未运行）
 
@@ -56,4 +56,4 @@
 - 执行元数据为保护秘密不保存完整 argv/环境，不能声称完整可复现；程序自身输出的秘密仍可能进入原始日志。
 - 外部构建与新产物记录仍使用已有历史构建存储/路径重基准机制，未全面迁移全部旧记录为逻辑路径。
 
-工作树未提交，因为 Apelin 应用尚未成功构建；未推送、未发布、未改运行中的安装。
+用户后续授权云编：改造提交 6277166 已推送至用户 Fork，并调度 CI #1。CI 未通过、未生成软件包，正在根据用户提供的日志修复并复测；未发布 Release、未改运行中的安装。

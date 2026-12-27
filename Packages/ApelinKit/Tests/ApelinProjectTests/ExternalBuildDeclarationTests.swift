@@ -6,7 +6,11 @@ import XCTest
 final class ExternalBuildDeclarationTests: XCTestCase {
     private func read(_ external: [String: Any], in root: URL) throws -> ExternalBuildDeclaration {
         let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "kind": "workspace", "external": external])
-        return try XCTUnwrap(ExternalBuildDeclaration.read(StrictJSON.parse(data), root: root))
+        // Evaluate parsing before XCTUnwrap: a rejected input is expected by reject().
+        // XCTUnwrap's throwing autoclosure otherwise records a failure even when
+        // the outer XCTAssertThrowsError correctly catches the parser error.
+        let declaration = try ExternalBuildDeclaration.read(StrictJSON.parse(data), root: root)
+        return try XCTUnwrap(declaration)
     }
 
     private func reject(_ external: [String: Any], field: String, in root: URL, file: StaticString = #filePath, line: UInt = #line) {
@@ -299,7 +303,7 @@ final class ExternalBuildDeclarationTests: XCTestCase {
                 for mode in ["external", "internal", "external", "internal"] {
                     object["buildSystem"] = .string(mode)
                     let document = JSONDocument.object(object)
-                    let data = try ProjectManifestFormat.data(document)
+                    let data = ProjectManifestFormat.data(document)
                     try data.write(to: manifest)
                     let loaded = try ProjectValidation.load(data)
                     XCTAssertEqual(loaded.document, document)
