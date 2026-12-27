@@ -1,5 +1,6 @@
 import ApelinCore
 import ApelinProject
+import ApelinProtocol
 import Darwin
 import UIKit
 
@@ -102,7 +103,7 @@ final class ExternalBuildSettingsController: FormTableController {
     }
 
     private func text(_ key: String) -> String { fields[key]?.text ?? "" }
-    private func json(_ value: JSONDocument) -> String { JSONWriter.indented(value) }
+    private func json(_ value: JSONDocument) -> String { String(decoding: ProjectManifestFormat.data(value), as: UTF8.self) }
 
     private func stringList(_ key: String) throws -> JSONDocument {
         let value = try StrictJSON.parse(Data(text(key).utf8))

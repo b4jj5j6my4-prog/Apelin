@@ -224,7 +224,7 @@ enum ExternalBuild {
             "HOME": inputs.home, "TMPDIR": temporary.path + "/", "LANG": "en_US.UTF-8", "TERM": "dumb",
             "APELIN_BUILD_ID": inputs.buildID,
             "APELIN_BOOTSTRAP": inputs.bootstrap.rawValue, "APELIN_ARCHITECTURE": inputs.bootstrap.layout.architecture,
-            "APELIN_PREFIX": inputs.bootstrap.layout.installPrefix, "APELIN_CONFIGURATION": inputs.configuration.rawValue,
+            "APELIN_PREFIX": inputs.bootstrap.layout.installPrefix, "APELIN_CONFIGURATION": inputs.configuration == .debug ? "debug" : "release",
             "APELIN_PROJECT_ROOT": projectRoot, "APELIN_PACKAGE_DIR": packages.path,
         ]) { _, new in new }
         variables.merge(declaration.environment) { _, new in new }

@@ -126,7 +126,7 @@ final class ExternalBuildTests: XCTestCase {
 
         let envLines = try String(contentsOf: project.root.appendingPathComponent("env.txt"), encoding: .utf8).split(separator: "\n")
         for line in ["APELIN_BUILD_ID=\(taskID.rawValue)", "APELIN_BOOTSTRAP=roothide", "APELIN_ARCHITECTURE=iphoneos-arm64e", "APELIN_PREFIX=", "APELIN_CONFIGURATION=debug", "APELIN_PACKAGE_DIR=\(work.appendingPathComponent("package").path)"] {
-            XCTAssertTrue(envLines.contains(Substring(line)), "\(line) in \(envLines)")
+            XCTAssertTrue(envLines.contains(Substring(line)), "Missing expected build environment entry: \(line)")
         }
     }
 
@@ -452,6 +452,10 @@ final class ExternalBuildTests: XCTestCase {
         XCTAssertNil(isolated["SDKROOT"])
         XCTAssertNil(isolated["APELIN_TOOLCHAIN_BIN"])
         XCTAssertEqual(isolated["APELIN_BUILD_ID"], inputs.buildID)
+        XCTAssertEqual(isolated["APELIN_CONFIGURATION"], "debug")
+        inputs.configuration = .release
+        XCTAssertEqual(environment()["APELIN_CONFIGURATION"], "release")
+        inputs.configuration = .debug
         inputs.declaration.useManagedEnvironment = true
         // This fixture has no registry. Opt-in preparation is optional, never a registry requirement.
         XCTAssertNotNil(environment()["PATH"])

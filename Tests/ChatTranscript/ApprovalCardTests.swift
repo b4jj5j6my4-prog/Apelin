@@ -125,6 +125,15 @@ func checkTraceStep() {
         check(step.title == title && step.subtitle == subtitle && step.hasDetail == hasDetail)
     }
 
+    for (tool, expected) in [
+        ("apelin_artifact_import", String(localized: "Import a package")),
+        ("apelin_artifact_inspect", String(localized: "Inspect a package")),
+        ("apelin_artifact_list", String(localized: "List package artifacts")),
+    ] {
+        let cards = transcript([prompt(1, "Check package"), toolCall(2, "artifact-call", tool), toolResult(3, "artifact-call")]).messages
+        check(cards.flatMap(\.trace).contains { $0.text == expected } || cards.contains { $0.text == expected }, "artifact tool title: \(tool)")
+    }
+
     var pending = ChatMessage(role: .approval(nil), text: "Run a command\n\nBuild with make")
     check(TraceStep(pending).title == "Run a command" && TraceStep(pending).hasDetail && TraceStep(pending).subtitle == String(localized: "Approval Required"))
     pending.runsAsRoot = true
