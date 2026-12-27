@@ -139,6 +139,39 @@ enum Dispatcher {
         case .buildAttach: return await host.attach(request, BuildAttachRequest.self)
         case .buildCancel: return await host.cancel(request, BuildCancelRequest.self)
         // Install, Files, Terminals, Tool Hosts
+        case .artifactImport: return await importArtifact(request, host: host)
+        case .artifactInspect:
+            do {
+                let query = try request.decode(ArtifactInspectRequest.self)
+                guard let registered = await host.artifacts.artifact(query.artifactID) else { throw ApelinError(.notFound, "artifact record not found") }
+                let (reply, _) = await host.forward(request, to: .build)
+                guard case let .success(bytes) = reply.result else { return (reply, []) }
+                var inspected = try JSONCoding.decode(PackageArtifact.self, from: bytes)
+                guard inspected.artifactID == registered.artifactID,
+                      InstallDigest.normalized(inspected.digest) == registered.digest,
+                      inspected.packageID == registered.packageID, inspected.version == registered.version,
+                      registered.architecture == nil || inspected.architecture == registered.architecture else {
+                    throw ApelinError(.conflict, "artifact inspection does not match the host's registered snapshot; reimport explicitly")
+                }
+                let target = BuildBootstrap.resolve(installRoot: host.installRoot, home: host.home)
+                let expected = target == .roothide ? "iphoneos-arm64e" : "iphoneos-arm64"
+                inspected.installationArchitecture = expected
+                inspected.compatibility = inspected.architecture == expected || inspected.architecture == "all" ? "architectureMatches; dependencies and conflicts decided by installer" : "incompatibleArchitecture"
+                inspected.authoritativePlanAvailable = false
+                return (.success(request.requestID, inspected), [])
+            } catch { return request.fail(error) }
+        case .artifactList: return await request.serve(ArtifactListRequest.self) { query in
+            let records = await host.artifacts.all(projectID: query.projectID)
+            var found: [PackageArtifact] = []
+            for record in records {
+                if var value = try? await artifact(record.artifactID, host: host) {
+                    // List only summary metadata; full untrusted fields and paths belong to explicit inspect.
+                    value.fields = [:]; value.packageFiles = []; value.maintainerScripts = []
+                    found.append(value)
+                }
+            }
+            return ArtifactListResponse(artifacts: found)
+        }
         case .installPackage: return await request.serve(InstallPackageRequest.self) { try await host.install.install($0, caller: request.caller) }
         case .removePackage: return await request.serve(RemovePackageRequest.self) { try await host.install.remove($0, caller: request.caller) }
         case .installationList: return await request.serve(InstallationListRequest.self) { try await host.install.list($0, caller: request.caller) }
@@ -189,6 +222,44 @@ enum Dispatcher {
 
     // MARK: Helpers
 
+    private static func importArtifact(_ request: HostRequest, host: SessionHost) async -> HostReply {
+        do {
+            let value = try request.decode(ArtifactImportRequest.self)
+            guard request.descriptors.isEmpty else { throw ApelinError(.badRequest, "local import takes a scoped path, not descriptors") }
+            if case let .worker(.agent, session) = request.caller {
+                guard let session, let entry = await AgentSessionTable.shared.entry(session), value.projectID == entry.project.id else {
+                    throw ApelinError(.denied, "an agent imports packages only from its current project")
+                }
+            }
+            guard await host.artifacts.all().filter({ $0.imported != nil }).count < ArtifactRegistry.maximumImportedCount else {
+                throw ApelinError(.conflict, "import registry is full; no package was copied")
+            }
+            guard CanonicalPath.isPlainRelative(value.path) else { throw ApelinError(.badRequest, "import path must be relative to the selected scope") }
+            let (reply, _) = await host.forward(request, to: .build)
+            if case let .success(body) = reply.result {
+                let imported = try JSONCoding.decode(PackageArtifact.self, from: body)
+                _ = try await host.artifacts.record(imported: imported)
+            }
+            return (reply, [])
+        } catch { return request.fail(error) }
+    }
+
+    private static func artifact(_ id: String, host: SessionHost) async throws -> PackageArtifact {
+        guard let record = await host.artifacts.artifact(id) else { throw ApelinError(.notFound, "artifact record not found; import the package first") }
+        if var imported = record.imported {
+            imported.available = FileManager.default.isReadableFile(atPath: host.dataFolder.root.appendingPathComponent(record.path).path)
+            return imported
+        }
+        let available = FileManager.default.isReadableFile(atPath: record.path)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: record.path)
+        let bytes = record.byteCount ?? (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        return PackageArtifact(artifactID: record.artifactID, digest: "sha256:" + record.digest, byteCount: bytes,
+                               filename: (record.path as NSString).lastPathComponent, packageID: record.packageID ?? "",
+                               version: record.version ?? "", architecture: record.architecture ?? "unknown", sourceCategory: record.sourceCategory ?? "historicalArtifact",
+                               buildID: record.buildID, projectID: record.projectID, createdAt: record.recordedAt,
+                               path: record.path, packageFiles: record.packageFiles ?? [], available: available)
+    }
+
     private static func envForward<R: OperationRequest>(_ r: HostRequest, _: R.Type, host: SessionHost, check: (R, String?) async -> ApelinError?) async -> HostReply {
         await authorizeAgent(r, R.self, check: check) { await host.forward(r, to: .environment) }
     }
@@ -230,39 +301,38 @@ enum Dispatcher {
 
     private static func startBuild(_ request: HostRequest, host: SessionHost) async -> HostReply {
         var bound = request
-        if case let .worker(.agent, session) = request.caller {
-            var build: BuildStartRequest
-            do { build = try request.decode(BuildStartRequest.self) }
-            catch { return request.fail(ApelinError(.badRequest, "\(error)")) }
+        do {
+            var build = try request.decode(BuildStartRequest.self)
             build.approvedBuildDigest = nil
-            if await host.approvals.mode(session: session).asks {
-                let check = HostRequest(request: (try? WireRequest(ProjectCheckRequest(projectID: build.projectID))) ?? request.request, descriptors: [], caller: .app)
-                let (reply, _) = await host.forward(check, to: .build)
-                let json: JSONValue? = if case let .success(body) = reply.result {
-                    try? JSONCoding.decode(JSONValue.self, from: body)
-                } else {
-                    nil
-                }
-                if json?["buildSystem"]?.stringValue == BuildSystemKind.external.rawValue {
-                    if let refusal = await AgentExternalBuildRules.authorize(build, session: session, registry: host.registry) {
-                        return request.fail(refusal)
+            build.approvedExternalJSON = nil
+            let project = try AgentProjects.resolve(home: host.home, projectID: build.projectID, projectName: nil)
+            let manifest = try AgentProjects.readManifest(project.path + "/apelin-project.json")
+            let isExternal = manifest["buildSystem"]?.stringValue != "internal"
+                && (manifest["kind"]?.stringValue == "workspace" || manifest["buildSystem"]?.stringValue == "external")
+            if case let .worker(.agent, session) = request.caller {
+                if isExternal {
+                    guard let external = manifest["external"] else { throw ApelinError(.badRequest, "external build profile is missing") }
+                    if let refusal = await AgentExternalBuildRules.authorize(build, session: session, registry: host.registry) { return request.fail(refusal) }
+                    let current = try AgentProjects.readManifest(project.path + "/apelin-project.json")
+                    guard current["external"] == external else { throw ApelinError(.conflict, "external profile changed during approval; review it again") }
+                    build.approvedExternalJSON = String(decoding: try JSONCoding.encode(external), as: UTF8.self)
+                } else if await host.approvals.mode(session: session).asks {
+                    let check = HostRequest(request: try WireRequest(ProjectCheckRequest(projectID: build.projectID)), descriptors: [], caller: .app)
+                    let (reply, _) = await host.forward(check, to: .build)
+                    guard case let .success(body) = reply.result,
+                          let digest = try JSONCoding.decode(JSONValue.self, from: body)["descriptionDigests"]?["build"]?.stringValue else {
+                        throw ApelinError(.denied, "approval required: the host could not compute this project's build description")
                     }
-                } else {
-                    guard let digest = json?["descriptionDigests"]?["build"]?.stringValue else {
-                        return request.fail(ApelinError(.denied, "approval required: the host could not compute the build description of \(build.projectID), so it cannot tell it matches the template"))
+                    guard try await host.approvals.allows(digest, kind: .build, project: build.projectID) else {
+                        throw ApelinError(.denied, "approval required: this build description has not been approved")
                     }
-                    do {
-                        guard try await host.approvals.allows(digest, kind: .build, project: build.projectID) else {
-                            return request.fail(ApelinError(.denied, "approval required: the build description \(digest) of project \(build.projectID) changed since the template and was never approved"))
-                        }
-                    } catch { return request.fail((error as? ApelinError) ?? ApelinError(.internal, "\(error)")) }
                     build.approvedBuildDigest = digest
                 }
             }
-            do { bound.request.payload = try JSONCoding.encode(build) }
-            catch { return request.fail(ApelinError(.internal, "encoding the build request: \(error)")) }
-        }
-        return await host.startTask(bound, kind: .build, role: .build, resumable: true)
+            bound.request.payload = try JSONCoding.encode(build)
+            // Replaying an external command after host interruption may repeat arbitrary repository side effects.
+            return await host.startTask(bound, kind: .build, role: .build, resumable: !isExternal)
+        } catch { return request.fail(error) }
     }
 
     private static func observeProjectCreate(_ reply: HostReply, host: SessionHost) async {

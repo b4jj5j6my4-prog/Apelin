@@ -28,6 +28,68 @@ func approvalLedgerAndRelayChecks() async throws {
         await expectErrorAsync("slash in project ID", code: .badRequest) { _ = try await reloaded.state(of: changed, kind: .build, project: "../x") }
     }
 
+    // MARK: Exact install approvals: session isolation, rollback, revocation and replay
+
+    do {
+        let env = await SessionHostTestEnv.make("artifact-install-approval")
+        let digest = String(repeating: "a", count: 64)
+        let otherDigest = String(repeating: "b", count: 64)
+        for mode: ApprovalMode in [.confirm, .relaxed, .full] {
+            let entry = await env.session("artifact-approval-\(mode.rawValue)", mode: mode, syncLedger: true)
+            func ask(_ id: String, tool: AgentToolName = .packageInstall, value: String? = nil) async {
+                await env.askDetail(entry, id, tool: tool.rawValue, key: "artifactInstall", ["artifactID": .string("artifact-one"), "digest": .string(value ?? digest)])
+            }
+            func take(_ id: String = "artifact-one", _ value: String? = nil, session: String? = nil) async -> Bool {
+                await env.ledger.takeArtifactInstall(artifactID: id, digest: value ?? digest, session: session ?? entry.sessionID)
+            }
+            await ask("wrong-tool", tool: .projectBuild); await env.relay(entry, "wrong-tool")
+            let wrongTool = await take()
+            await ask("retry"); await env.relay(entry, "retry", workerTakesIt: false)
+            let rollback = await take()
+            await env.relay(entry, "retry")
+            let wrongID = await take("artifact-two")
+            let wrongDigest = await take("artifact-one", otherDigest)
+            let wrongSession = await take(session: "another-session")
+            let normalized = await take("artifact-one", "sha256:" + digest.uppercased())
+            let repeated = await take()
+            await env.relay(entry, "retry")
+            let replayedRelay = await take()
+            check(!wrongTool && !rollback && !wrongID && !wrongDigest && !wrongSession && normalized && !repeated && !replayedRelay, "\(mode): exact normalized install grant isolates sessions, rolls back rejected relay and cannot replay")
+            await ask("revoke"); await env.relay(entry, "revoke")
+            await env.relay(entry, "revoke", decision: .deny)
+            let revoked = await take()
+            await env.relay(entry, "revoke")
+            let revokedReplay = await take()
+            check(!revoked && !revokedReplay, "\(mode): denial revokes pending install without replay")
+            await ask("forget"); await env.relay(entry, "forget")
+            await env.ledger.forgetSession(entry.sessionID)
+            let forgotten = await take()
+            check(!forgotten, "\(mode): session cleanup removes pending install")
+            await ask("concurrent"); await env.relay(entry, "concurrent")
+            async let takeA = env.ledger.takeArtifactInstall(artifactID: "artifact-one", digest: digest, session: entry.sessionID)
+            async let takeB = env.ledger.takeArtifactInstall(artifactID: "artifact-one", digest: digest, session: entry.sessionID)
+            let race = await [takeA, takeB]
+            check(race.filter { $0 }.count == 1, "\(mode): concurrent install consumes approval at most once")
+        }
+        let direct = try await env.ledger.allowArtifactInstall(artifactID: "artifact-one", digest: digest, approvalID: "withdraw", session: "direct")
+        if let direct { await env.ledger.withdrawArtifactInstall(direct) }
+        let withdrawn = await env.ledger.takeArtifactInstall(artifactID: "artifact-one", digest: digest, session: "direct")
+        let reminted = try await env.ledger.allowArtifactInstall(artifactID: "artifact-one", digest: digest, approvalID: "withdraw", session: "direct")
+        check(!withdrawn && reminted == nil, "withdrawn install grant retains replay tombstone")
+        _ = try await env.ledger.allowArtifactInstall(artifactID: "artifact-one", digest: digest, approvalID: "volatile", session: "direct")
+        let restartedLedger = ApprovalLedger(directory: scratch.appendingPathComponent("env-artifact-install-approval/approvals"))
+        let afterRestart = await restartedLedger.takeArtifactInstall(artifactID: "artifact-one", digest: digest, session: "direct")
+        check(!afterRestart, "pending artifact install consent is not restored after host restart")
+        let ended = await env.session("artifact-ended")
+        await env.askDetail(ended, "ended-install", tool: AgentToolName.packageInstall.rawValue, key: "artifactInstall", ["artifactID": .string("artifact-one"), "digest": .string(digest)])
+        await env.registry.finish(ended.task.taskID, .succeeded, message: "closed")
+        let endedRelay = await env.relay(ended, "ended-install")
+        check(!endedRelay, "ended session cannot approve artifact install")
+        await expectErrorAsync("malformed install digest", code: .badRequest) {
+            _ = try await env.ledger.allowArtifactInstall(artifactID: "a", digest: "not-a-sha", approvalID: "bad", session: "s")
+        }
+    }
+
     // MARK: shell_run approvals, >1000-event lookup, session grants & cross-project reachability
 
     do {
@@ -233,15 +295,49 @@ func agentActionRuleChecks() async throws {
 
     do {
         let debug = BuildStartRequest(projectID: "p-workspace", configuration: .debug)
-        func askBuild(_ e: AgentSessionTable.Entry, _ id: String, project: String = "p-workspace", config: String = "debug", bootstrap: String? = nil) async {
-            var d: [String: JSONValue] = ["projectID": .string(project), "script": .string("apelin/build.sh"), "configuration": .string(config)]
+        let workspacePath = scratchPath + "/external-rules-workspace"
+        let workspace = ResolvedProject(id: "p-workspace", name: "Workspace", path: workspacePath)
+        let externalText = #"{"script":"apelin/build.sh","arguments":["--debug"],"environment":{"TEST":"1"},"output":"out/package.deb"}"#
+        let profile = json(externalText)
+        let reordered = json(#"{"output":"out/package.deb","environment":{"TEST":"1"},"arguments":["--debug"],"script":"apelin/build.sh"}"#)
+        let profileDigest = try ExternalProfileDigest.digest(profile)
+        let reorderedDigest = try ExternalProfileDigest.digest(reordered)
+        let foundationObject = try JSONSerialization.jsonObject(with: Data(externalText.utf8))
+        let agentDigest = try ExternalProfileDigest.digest(object: foundationObject)
+        check(profileDigest == reorderedDigest && profileDigest == agentDigest && profileDigest.hasPrefix("sha256:") && profileDigest.count == 71, "agent Foundation profile and host JSONValue produce identical order-independent digest")
+        let changedProfile = json(externalText.replacingOccurrences(of: #""TEST":"1""#, with: #""TEST":"2""#))
+        let changedDigest = try ExternalProfileDigest.digest(changedProfile)
+        check(changedDigest != profileDigest, "profile digest binds environment values without storing them")
+        let privateCard: JSONValue = .object(["tool": .string(AgentToolName.projectBuild.rawValue), "detail": .object([AgentExternalBuildRules.detailKey: .object(["projectID": .string("p-workspace"), "script": .string("apelin/build.sh"), "configuration": .string("debug"), "externalJSON": .string(profileDigest)])])])
+        let encodedCard = String(decoding: try JSONCoding.encode(privateCard), as: UTF8.self)
+        check(!encodedCard.contains("environment") && !encodedCard.contains("TEST"), "approval event stores profile hash rather than environment fields")
+        check(AgentExternalBuildRules.covers(debug, asked: privateCard, external: profile), "host accepts matching profile digest")
+        let legacyCard: JSONValue = .object(["tool": .string(AgentToolName.projectBuild.rawValue), "detail": .object([AgentExternalBuildRules.detailKey: .object(["projectID": .string("p-workspace"), "script": .string("apelin/build.sh"), "configuration": .string("debug"), "externalJSON": .string(externalText)])])])
+        check(!AgentExternalBuildRules.covers(debug, asked: legacyCard, external: profile), "host refuses old plaintext profile approval")
+        write(workspacePath + "/apelin-project.json", #"{"projectID":"p-workspace","external":\#(externalText)}"#)
+        func askBuild(_ e: AgentSessionTable.Entry, _ id: String, project: String = "p-workspace", config: String = "debug", bootstrap: String? = nil, script: String = "apelin/build.sh", external: String? = nil) async {
+            let profileDigest = (try? ExternalProfileDigest.digest(json(external ?? externalText))) ?? "invalid-profile"
+            var d: [String: JSONValue] = ["projectID": .string(project), "script": .string(script), "configuration": .string(config), "externalJSON": .string(profileDigest)]
             d["bootstrap"] = bootstrap.map(JSONValue.string)
             await env.askDetail(e, id, tool: "apelin_project_build", key: AgentExternalBuildRules.detailKey, d)
         }
-        let strictExt = await assertApprovalRule("ext-build", env: env, alwaysAsks: true, ask: { await askBuild($0, $1) }, mismatches: [("config", { await askBuild($0, $1, config: "release") }), ("bootstrap", { await askBuild($0, $1, bootstrap: "rootless") }), ("project", { await askBuild($0, $1, project: "p-other") })], authorize: { await AgentExternalBuildRules.authorize(debug, session: $0?.sessionID, registry: env.registry) })
+        let strictExt = await assertApprovalRule("ext-build", env: env, alwaysAsks: true, project: workspace, ask: { await askBuild($0, $1) }, mismatches: [("script", { await askBuild($0, $1, script: "evil.sh") }), ("external arguments", { await askBuild($0, $1, external: #"{"script":"apelin/build.sh","arguments":["--release"]}"#) }), ("config", { await askBuild($0, $1, config: "release") }), ("bootstrap", { await askBuild($0, $1, bootstrap: "rootless") }), ("project", { await askBuild($0, $1, project: "p-other") })], authorize: { await AgentExternalBuildRules.authorize(debug, session: $0?.sessionID, registry: env.registry) })
         await askBuild(strictExt, "ext-named", config: "release", bootstrap: "rootless"); await env.approve(strictExt, "ext-named")
         let named = await AgentExternalBuildRules.authorize(BuildStartRequest(projectID: "p-workspace", configuration: .release, bootstrap: .rootless), session: strictExt.sessionID, registry: env.registry)
         check(named == nil, "explicit bootstrap matches matching approval")
+        for (mode, command) in [("script", "apelin/build.sh"), ("executable", "/usr/bin/make"), ("shellCommand", "sh build.sh && echo ready")] {
+            let text = "{\"\(mode)\":\"\(command)\",\"arguments\":[\"all\"]}"
+            write(workspacePath + "/apelin-project.json", "{\"projectID\":\"p-workspace\",\"external\":\(text)}")
+            await askBuild(strictExt, "ext-\(mode)", script: command, external: text); await env.approve(strictExt, "ext-\(mode)")
+            let accepted = await AgentExternalBuildRules.authorize(debug, session: strictExt.sessionID, registry: env.registry)
+            check(accepted == nil, "external \(mode) uses same raw display and approval value")
+        }
+        await askBuild(strictExt, "ext-stale", script: "sh build.sh && echo ready", external: #"{"shellCommand":"sh build.sh && echo ready","arguments":["all"]}"#)
+        await env.approve(strictExt, "ext-stale")
+        write(workspacePath + "/apelin-project.json", #"{"external":{"shellCommand":"sh build.sh && echo ready","arguments":["install"]}}"#)
+        let staleExternal = await AgentExternalBuildRules.authorize(debug, session: strictExt.sessionID, registry: env.registry)
+        check(staleExternal != nil, "external configuration changed after approval is refused")
+        check(AgentExternalBuildRules.externalScript(json(#"{"script":"a","executable":"b"}"#)) == nil && AgentExternalBuildRules.externalScript(json(#"{"shellCommand":" "}"#)) == nil, "ambiguous and empty external commands refused")
 
         let home = scratchPath + "/proj-rules-home"; let projects = DataFolder(home: home).projects
         for (name, id) in [("Mine", "p-mine"), ("Theirs", "p-theirs")] {

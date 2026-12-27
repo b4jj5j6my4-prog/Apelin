@@ -10,12 +10,16 @@ extension BuiltInSkills {
         dedicated tools, except the two cases below that run as root: a
         dependency's install, and Irisin's questions and dry runs.
 
-        ## Your project's build → apelin_package_install
-        A package you built installs with `apelin_package_install` (the package artifact's id
-        and digest), then `apelin_package_confirm_loaded` and `apelin_package_remove`, as the
-        apelin-packaging-and-install skill says. That path keeps the approval, the
-        load check and the removal handle working; nothing else does. Never
-        build or place a `.deb` yourself, and never install it with irisin-cli.
+        ## Registered package → apelin_package_install
+        A built or imported package installs with apelin_package_install using
+        its exact registered artifact ID and digest. Use apelin_artifact_import
+        for a current-project-relative existing .deb, or artifact list/inspect
+        for historical and other projects' snapshots. A current build is not
+        required; import never fabricates a build or load marker. Every install
+        requires one-time approval of those exact bytes in every mode. Never
+        install a local package with irisin-cli; use the dedicated install tool.
+        Only confirm a build's load when it actually has the marker; removal
+        requires an installation record marked removable.
 
         ## A dependency from a repository → irisin-cli as root
         A project may depend on a package from a repository the user has (an

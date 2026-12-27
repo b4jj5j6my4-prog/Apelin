@@ -40,8 +40,10 @@ public struct InstallPackageRequest: OperationRequest {
     public static let operation = AppOperation.installPackage
     public var artifactID: String
     public var digest: String
-    public init(artifactID: String, digest: String) {
-        self.artifactID = artifactID; self.digest = digest
+    /// Stable UUID for retries of one install intent; nil preserves legacy behavior.
+    public var requestID: String?
+    public init(artifactID: String, digest: String, requestID: String? = nil) {
+        self.artifactID = artifactID; self.digest = digest; self.requestID = requestID
     }
 }
 

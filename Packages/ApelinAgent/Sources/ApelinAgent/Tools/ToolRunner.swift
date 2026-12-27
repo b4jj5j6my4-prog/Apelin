@@ -30,6 +30,7 @@ actor ToolRunner {
     let root: ScopedRoot
     private var policy: ApprovalPolicy
     let host: HostClient
+    let artifactHost: any AgentHost
     let digests: any ApprovalDigestStore
     let gate: ApprovalGate
     let memory: MemoryStore?
@@ -50,10 +51,10 @@ actor ToolRunner {
         host: HostClient, digests: any ApprovalDigestStore, gate: ApprovalGate,
         memory: MemoryStore? = nil, skills: URL? = nil, readOnlyRoots: ReadOnlyRoots = .none,
         record: (@Sendable (AgentSessionEvent) async throws -> Void)? = nil,
-        webFetch: WebFetch = .shared, journal: SessionJournal? = nil,
+        webFetch: WebFetch = .shared, journal: SessionJournal? = nil, artifactHost: (any AgentHost)? = nil,
     ) {
         self.sessionID = sessionID; self.project = project; self.root = root; self.policy = policy
-        self.host = host; self.digests = digests; self.gate = gate; self.memory = memory
+        self.host = host; self.artifactHost = artifactHost ?? host; self.digests = digests; self.gate = gate; self.memory = memory
         self.skills = skills; self.readOnlyRoots = readOnlyRoots; self.record = record
         self.webFetch = webFetch; self.journal = journal; toolExtensions = ToolExtensionSessions(host: host)
     }
@@ -193,7 +194,7 @@ actor ToolRunner {
         case .none, .command:
             guard case let .local(name) = tool else { return true }
             return ![
-                .packageRemove, .gitPush, .toolchainSetup, .sdkImport, .skillSave, .skillRemove,
+                .packageInstall, .packageRemove, .gitPush, .toolchainSetup, .sdkImport, .skillSave, .skillRemove,
                 .feedbackSend, .gitCreateRepository, .gitForkRepository, .projectDelete, .packagePublish,
                 .packageRelease, .feedbackEdit, .gitCreateIssue, .gitCommentIssue, .gitRunWorkflow,
                 .gitSquash, .gitResetToRemote,
@@ -289,10 +290,24 @@ actor ToolRunner {
                 built.identifierHint = await firstInstallIdentifierHint()
             }
             return json(built)
+        case .artifactImport:
+            guard !project.isTemporary else { throw ToolArgumentError("Import packages in a project's conversation.") }
+            let path = try arguments.requireString("path")
+            _ = try ArtifactTools.importPath(path, in: root)
+            return try await json(artifactHost.importArtifact(path: path))
+        case .artifactInspect:
+            return try await json(artifactHost.inspectArtifact(artifactID: arguments.requireString("artifact_id")))
+        case .artifactList:
+            let projectID = try arguments.argNonEmptyString("project").map { try host.resolveProject($0).id }
+            return try await json(artifactHost.listArtifacts(projectID: projectID))
         case .packageInstall:
-            guard facts.description != nil else { throw ToolDeniedError(message: "the packaging description could not be checked") }
-            var installed = try await host.install(artifactID: arguments.requireString("artifact_id"), artifactDigest: arguments.requireString("artifact_digest"))
-            if installed.succeeded {
+            guard case let .artifactInstall(id, digest) = facts.detail else {
+                throw ToolDeniedError(message: "the package artifact could not be checked")
+            }
+            var installed = try await host.install(artifactID: id, artifactDigest: digest)
+            if installed.succeeded, let artifact = try? await artifactHost.inspectArtifact(artifactID: id),
+               artifact.projectID == project.id, artifact.buildID != nil, artifact.sourceCategory == "internalBuild"
+            {
                 installed.relaunchHint = AppRelaunch.hint(in: root)
             }
             return json(installed)

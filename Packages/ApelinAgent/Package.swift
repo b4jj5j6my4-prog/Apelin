@@ -49,7 +49,7 @@ let package = Package(
                 .product(name: "ApelinToolCore", package: "ApelinToolHost"),
             ],
             path: "Tests",
-            exclude: ["ApelinAgentLiveTests"],
+            exclude: ["ApelinAgentLiveTests", "StaticChecks"],
         ),
         .testTarget(
             name: "ApelinAgentLiveTests",

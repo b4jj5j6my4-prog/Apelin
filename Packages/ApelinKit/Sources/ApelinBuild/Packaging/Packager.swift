@@ -35,7 +35,11 @@ struct ArtifactRecord: Codable, Sendable, Equatable {
     var packageFiles: [String]?
 
     var wireArtifact: BuildArtifact {
-        BuildArtifact(artifactID: artifactID, digest: digest, packageID: packageID, version: packageVersion, dsymUUIDs: dsyms.flatMap { $0.uuids.sorted { $0.key < $1.key }.map(\.value) }, buildID: buildID, bootstrap: bootstrap, packagingDigest: packagingDigest, path: path, projectID: projectID, packageFiles: packageFiles)
+        var artifact = BuildArtifact(artifactID: artifactID, digest: digest, packageID: packageID, version: packageVersion, dsymUUIDs: dsyms.flatMap { $0.uuids.sorted { $0.key < $1.key }.map(\.value) }, buildID: buildID, bootstrap: bootstrap, packagingDigest: packagingDigest, path: path, projectID: projectID, packageFiles: packageFiles)
+        artifact.architecture = architecture
+        artifact.byteCount = byteCount
+        artifact.sourceCategory = buildSystem == .external ? "externalBuild" : "internalBuild"
+        return artifact
     }
 
     /// Non-directory entries sorted shallowest first, so a capped list keeps executables before nested resources.

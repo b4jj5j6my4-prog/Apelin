@@ -26,7 +26,14 @@ enum ProjectActions {
         ) { [weak presenter] _ in
             presenter?.presentPageAsFormSheet(ProjectDistributionController(projectName: projectName, onPrepare: onPrepareDistribution))
         }
+        let buildSettings = UIAction(title: String(localized: "Build Settings"), image: UIImage(systemName: "slider.horizontal.3")) { [weak presenter] _ in
+            presenter?.presentPageAsFormSheet(ExternalBuildSettingsController(projectName: projectName))
+        }
+        let artifacts = UIAction(title: String(localized: "Package Artifacts"), image: UIImage(systemName: "archivebox")) { [weak presenter] _ in
+            presenter?.presentPageAsFormSheet(PackageArtifactsController(projectName: projectName))
+        }
         return UIMenu(children: [
+            UIMenu(options: .displayInline, children: [buildSettings, artifacts]),
             UIMenu(options: .displayInline, children: chatActions),
             UIMenu(options: .displayInline, children: folders),
             UIMenu(title: String(localized: "Project"), options: .displayInline, children: [renameAction] + (instructions.map { [$0] } ?? []) + [export, distribute]),

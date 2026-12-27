@@ -77,7 +77,7 @@ struct EnvironmentAndContextTests {
             "- Device: iPhone16,1 (arm64e), iOS 17.3.1; CPU features: FEAT_DotProd, FEAT_LRCPC; missing FEAT_SHA3.",
             "- Bootstrap: rootless, install root \(jb).", "- Toolchains: none installed.", "- SDKs: none registered.",
             "This project binds toolchain gone, which is not installed here", "This project binds SDK gone-too, which is not registered here",
-            "shell_run has no Apelin compiler until a toolchain is installed", "never through a login shell",
+            "shell_run has no Apelin-managed compiler", "never through a login shell",
             "- file_read, file_list, file_grep and file_find also read, never write, an absolute path inside Apelin's development extensions (\(jb)/usr/share/apelin/development) or the registered SDKs (\(sdks)). The headers a template's support component adds, such as the Preferences framework's, are in `<extension id>/support/include` there.",
         ] {
             #expect(hosted.contains(line))
@@ -108,7 +108,7 @@ struct EnvironmentAndContextTests {
         let pathCases: [([String], String, String?)] = [
             (["git", "make"], "- Also on shell_run's PATH: git, make. Not installed: cmake, dpkg-deb, ldid, ninja, perl, python3, xcrun.", "dpkg-deb builds"),
             ([], "- Also on shell_run's PATH: none of cmake, dpkg-deb, git, ldid, make, ninja, perl, python3, xcrun.", nil),
-            (["dpkg-deb", "git"], "- Also on shell_run's PATH: dpkg-deb, git. Not installed: cmake, ldid, make, ninja, perl, python3, xcrun. dpkg-deb builds a package only inside a workspace's declared build script, which apelin_project_build runs; never build one with it yourself.", nil),
+            (["dpkg-deb", "git"], "- Also on shell_run's PATH: dpkg-deb, git. Not installed: cmake, ldid, make, ninja, perl, python3, xcrun. dpkg-deb may be used by a workspace's own packaging workflow; register an existing output with apelin_artifact_import before installation.", nil),
         ]
         for (cmds, expected, forbidden) in pathCases {
             inputs.commandsFound = Set(cmds)

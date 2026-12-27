@@ -10,12 +10,11 @@ extension BuiltInSkills {
         result lists artifacts with an `id`, a `kind` and a `digest`.
 
         ## Where the package goes
-        - The `.deb` stays in Apelin's folder for that build, outside the
-          project; the file tools do not reach it. It is the project's only
-          package: never repack, rename or copy it into the project, and
-          never make one yourself with `dpkg-deb -b`, `ar` or `tar`, to test
-          or to hand over. A workspace's declared build script is the one
-          place a package is put together (apelin-external-build).
+        - Built packages stay in Apelin's build folder. Do not repack them or
+          copy them into the project just to install them. Existing packages can
+          instead be registered with apelin_artifact_import using a current-project-
+          relative path; importing validates and snapshots bytes, not a fake build.
+          A workspace keeps its own packaging command (apelin-external-build).
         - A user who wants the package file takes it from Distribute… in the
           project chat's More (…) menu: it runs a release build for the
           bootstrap they choose, then exports that package. Release builds
@@ -77,16 +76,19 @@ extension BuiltInSkills {
             of it must be carried over before the old package goes.
 
         ## Install
-        - Call `apelin_package_install` with the `package` artifact's `id` and `digest`
-          exactly as `apelin_project_build` returned them. The host copies that artifact to
-          private staging and checks the digest before the installer sees it; a
-          mismatch is refused, so never guess or reuse a digest from an older
-          build.
-        - The packaging description (control fields, maintainer scripts,
-          install layout, dependencies) is compared with the template. Matching
-          installs run; a changed one asks the user once, showing the package
-          id, the diff and every maintainer script. Do not add maintainer scripts
-          unless the task needs them; they run as root.
+        - Use apelin_artifact_list and apelin_artifact_inspect to read registered
+          package snapshots, including imported, historical and other projects'
+          artifacts. No current-project build is required. Check available first.
+        - Call apelin_package_install with that snapshot's artifactID and digest
+          (build results spell the ID id). The host stages and verifies bytes
+          before the installer sees them. A mismatch is refused; never substitute
+          a project packaging digest or a digest from another artifact.
+        - Every install asks for one-time artifactID + digest approval, in every
+          mode, with no remembered session grant. Maintainer scripts run as root;
+          inspect the artifact metadata before asking. Do not add them needlessly.
+        - The backend exposes single-package submitInstall, not an authoritative
+          plan, atomic batch, standalone upgrade or dependency solver. Same-ID
+          upgrades use install; report actual backend results and protections.
         - The result carries a `transactionID` and, on success, an
           `installationID`, which `apelin_package_remove` takes;
           `apelin_package_list` finds it again later.

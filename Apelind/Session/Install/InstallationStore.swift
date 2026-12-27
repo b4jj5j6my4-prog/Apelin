@@ -40,6 +40,9 @@ struct InstallationRecord: Codable, Equatable, Sendable {
     var removalTransactionID: String?
     var removalTaskID: String?
     var removalReceipt: Receipt?
+    var requestID: String? = nil
+    /// Host-derived caller namespace, never supplied by the worker.
+    var requestScope: String? = nil
 }
 
 /// Persists managed installation records under `<state>/installations/<installationID>.json` (0700).
@@ -60,9 +63,19 @@ actor InstallationStore {
         loadIfNeeded(); return records.values.sorted { $0.createdAt < $1.createdAt }
     }
 
+    func installRequest(_ requestID: String, scope: String) -> InstallationRecord? {
+        loadIfNeeded()
+        return records.values.first { $0.requestID == requestID && $0.requestScope == scope }
+    }
+
     func save(_ record: InstallationRecord) throws {
         loadIfNeeded()
         guard Self.validID(record.installationID) else { throw ApelinError(.internal, "bad installation ID") }
+        if let requestID = record.requestID, let scope = record.requestScope,
+           let previous = records.values.first(where: { $0.requestID == requestID && $0.requestScope == scope }),
+           previous.installationID != record.installationID {
+            throw ApelinError(.conflict, "this install requestID already has an installation record")
+        }
         var record = record
         record.updatedAt = Date()
         try writePrivateJSON(record, to: directory.appendingPathComponent(record.installationID + ".json"))

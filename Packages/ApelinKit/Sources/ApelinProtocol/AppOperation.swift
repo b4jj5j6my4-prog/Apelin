@@ -7,6 +7,7 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
     case extensionList, projectCreate, projectCheck, projectRename, projectDelete
     case buildStart, buildAttach, buildCancel
     case installPackage, removePackage, installationList, respring, approvalDigestState
+    case artifactImport, artifactInspect, artifactList
     case fileRead, archiveExtract, protectedEditOpen, protectedEditCommit
     case ptyOpen, ptyAttach, ptyResize, ptyClose
     case logStream, crashList, crashOpen, crashSymbolicate
@@ -34,7 +35,7 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .environmentAttach, .environmentCancel: .environment
         case .extensionList, .projectCreate, .projectCheck, .projectRename, .projectDelete: .project
         case .buildStart, .buildAttach, .buildCancel: .build
-        case .installPackage, .removePackage, .installationList, .respring, .approvalDigestState: .install
+        case .installPackage, .removePackage, .installationList, .respring, .approvalDigestState, .artifactImport, .artifactInspect, .artifactList: .install
         case .fileRead, .archiveExtract, .protectedEditOpen, .protectedEditCommit: .files
         case .ptyOpen, .ptyAttach, .ptyResize, .ptyClose: .terminal
         case .logStream, .crashList, .crashOpen, .crashSymbolicate: .logs
@@ -78,6 +79,9 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .buildStart: BuildStartRequest.self
         case .buildAttach: BuildAttachRequest.self
         case .buildCancel: BuildCancelRequest.self
+        case .artifactImport: ArtifactImportRequest.self
+        case .artifactInspect: ArtifactInspectRequest.self
+        case .artifactList: ArtifactListRequest.self
         case .installPackage: InstallPackageRequest.self
         case .removePackage: RemovePackageRequest.self
         case .installationList: InstallationListRequest.self

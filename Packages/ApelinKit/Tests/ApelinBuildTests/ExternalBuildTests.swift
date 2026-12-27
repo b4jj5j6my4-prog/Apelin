@@ -63,7 +63,7 @@ final class ExternalBuildTests: XCTestCase {
         for (external, field) in [
             (#""scripts/build.sh""#, "/external "), (#"{"interpreter": "sh"}"#, "/external/script"),
             (#"{"script": "../outside.sh"}"#, "/external/script"), (#"{"script": "/bin/sh"}"#, "/external/script"),
-            (#"{"script": ".hidden/build.sh"}"#, "/external/script"), (#"{"script": "scripts/missing.sh"}"#, "/external/script"),
+            (#"{"script": "scripts/missing.sh"}"#, "/external/script"),
             (#"{"script": "scripts"}"#, "/external/script"), (#"{"script": "scripts/build.sh", "command": "make"}"#, "/external/command"),
             (#"{"script": "scripts/build.sh", "interpreter": "ruby"}"#, "/external/interpreter"),
             (#"{"script": "scripts/build.sh", "arguments": "--fast"}"#, "/external/arguments"),
@@ -114,15 +114,15 @@ final class ExternalBuildTests: XCTestCase {
 
         let artifact = try events.artifact()
         let work = worker.store.workDirectory(projectID: project.id, buildID: taskID.rawValue)
-        XCTAssertTrue(artifact.projectID == project.id && artifact.buildID == taskID.rawValue && artifact.path == work.appendingPathComponent("package/\(deb.lastPathComponent)").path)
+        XCTAssertTrue(artifact.projectID == project.id && artifact.buildID == taskID.rawValue && artifact.path == work.appendingPathComponent("artifacts/\(taskID.rawValue).deb").path)
         XCTAssertEqual(artifact.digest, try CanonicalJSON.sha256Tag(Data(contentsOf: deb)))
         XCTAssertEqual(artifact.packageFiles, ["/Library/MobileSubstrate/DynamicLibraries/Imported.dylib", "/Library/MobileSubstrate/DynamicLibraries/Imported.plist"])
 
         let record = try ArtifactStore(store: worker.store).load(taskID.rawValue)
         XCTAssertTrue(record.buildSystem == .external && record.buildDigest == nil && record.packagingDigest == artifact.packagingDigest && record.architecture == "iphoneos-arm64e")
-        let check = try XCTUnwrap(record.loadCheck)
-        XCTAssertEqual([check.marker, check.markerSubsystem, check.dylibLogicalPath, check.dylibInstalledPath], ["ApelinLoaded \(taskID.rawValue)", "com.example.imported", "/Library/MobileSubstrate/DynamicLibraries/Imported.dylib", "/Library/MobileSubstrate/DynamicLibraries/Imported.dylib"])
-        XCTAssertEqual(check.bundles, ["com.apple.springboard"])
+        XCTAssertNil(record.loadCheck)
+        XCTAssertEqual(last["artifactIDs"], .array([.string(taskID.rawValue)]))
+        XCTAssertEqual(events.payloads("artifactDiscovery").first?["count"]?.doubleValue, 1)
 
         let envLines = try String(contentsOf: project.root.appendingPathComponent("env.txt"), encoding: .utf8).split(separator: "\n")
         for line in ["APELIN_BUILD_ID=\(taskID.rawValue)", "APELIN_BOOTSTRAP=roothide", "APELIN_ARCHITECTURE=iphoneos-arm64e", "APELIN_PREFIX=", "APELIN_CONFIGURATION=debug", "APELIN_PACKAGE_DIR=\(work.appendingPathComponent("package").path)"] {
@@ -130,31 +130,22 @@ final class ExternalBuildTests: XCTestCase {
         }
     }
 
-    func testABuildFormatsTheManifestOnceAndThenLeavesItAlone() throws {
-        let deb = try package(.roothide)
-        let project = try workspace(script: "cp apelin-project.json \"$APELIN_PACKAGE_DIR/../seen.json\"\ncp \"$1\" \"$APELIN_PACKAGE_DIR/\"\n", external: #"{"script": "apelin/build.sh", "arguments": ["\#(deb.path)"]}"#)
+    func testExternalBuildNeverFormatsTheManifest() throws {
+        let project = try workspace(script: "cp apelin-project.json \"$APELIN_PACKAGE_DIR/../seen.json\"\n")
         let manifest = project.root.appendingPathComponent("apelin-project.json")
         XCTAssertEqual(chmod(manifest.path, 0o640), 0)
-        let oneLine = try Data(contentsOf: manifest), expected = try XCTUnwrap(ProjectManifestFormat.formatted(oneLine))
-        XCTAssertNotEqual(oneLine, expected)
-        let manifestLines: (BuildEvents) -> [String] = { $0.logLines.filter { $0.contains("apelin-project.json") } }
-
+        let original = try Data(contentsOf: manifest)
+        let inode = try FileManager.default.attributesOfItem(atPath: manifest.path)[.systemFileNumber]
         let (taskID, first) = try build(project.id)
         XCTAssertEqual(first.state, "succeeded", "\(first.logLines)")
-        XCTAssertEqual(manifestLines(first), ["formatted apelin-project.json: two spaces a level, one member a line; no value changed"])
-        XCTAssertEqual(try Data(contentsOf: manifest), expected)
-        XCTAssertEqual(try StrictJSON.parse(expected).description, try StrictJSON.parse(oneLine).description)
+        XCTAssertEqual(try Data(contentsOf: manifest), original)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: manifest.path)[.posixPermissions] as? Int, 0o640)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: manifest.path)[.systemFileNumber] as? NSNumber, inode as? NSNumber)
         let work = worker.store.workDirectory(projectID: project.id, buildID: taskID.rawValue)
-        XCTAssertEqual(try Data(contentsOf: work.appendingPathComponent("seen.json")), expected)
-        XCTAssertTrue(try String(contentsOf: work.appendingPathComponent("build.log"), encoding: .utf8).contains("formatted apelin-project.json"))
-
-        let inode = try FileManager.default.attributesOfItem(atPath: manifest.path)[.systemFileNumber] as? Int
-        let (_, second) = try build(project.id)
-        XCTAssertEqual(second.state, "succeeded", "\(second.logLines)")
-        XCTAssertEqual(manifestLines(second), [])
-        XCTAssertEqual(try Data(contentsOf: manifest), expected)
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: manifest.path)[.systemFileNumber] as? Int, inode)
+        XCTAssertEqual(try Data(contentsOf: work.appendingPathComponent("seen.json")), original)
+        XCTAssertFalse(first.logLines.contains { $0.contains("formatted apelin-project.json") })
+        XCTAssertEqual(first.last?["artifactIDs"], .array([]))
+        XCTAssertNil(first.last?["artifactID"])
     }
 
     func testPackageFilesKeepTheShallowestWhenCapped() throws {
@@ -194,12 +185,8 @@ final class ExternalBuildTests: XCTestCase {
     }
 
     func testBuildFailsWithWhy() throws {
-        let (roothide, rootless) = try (package(.roothide), package(.rootless))
         for (script, arguments, expected) in [
-            ("echo broken >&2\nexit 3\n", "[]", "apelin/build.sh failed with status 3"),
-            ("exit 0\n", "[]", "wrote no package"),
-            ("cp \"$1\" \"$APELIN_PACKAGE_DIR/a.deb\"\ncp \"$1\" \"$APELIN_PACKAGE_DIR/b.deb\"\n", #"["\#(roothide.path)"]"#, "wrote 2 packages"),
-            ("cp \"$1\" \"$APELIN_PACKAGE_DIR/\"\n", #"["\#(rootless.path)"]"#, "is for iphoneos-arm64, not iphoneos-arm64e"),
+            ("echo broken >&2\nexit 3\n", "[]", "external command failed with status 3"),
             ("echo not a package > \"$APELIN_PACKAGE_DIR/x.deb\"\n", "[]", "is not a package Apelin can read"),
         ] {
             let project = try workspace(script: script, external: #"{"script": "apelin/build.sh", "arguments": \#(arguments)}"#)
@@ -209,12 +196,336 @@ final class ExternalBuildTests: XCTestCase {
         }
     }
 
+    private func metadata(_ name: String, taskID: TaskID, projectID: String) throws -> [String: Any] {
+        let work = worker.store.workDirectory(projectID: projectID, buildID: taskID.rawValue)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: work.appendingPathComponent(name))) as? [String: Any])
+    }
+
+    func testDirectModeUsesConfiguredPATHAndPreservesArgumentsAndCWD() throws {
+        let project = try workspace(script: "", external: #"{"executable":"capture","arguments":["a b","$HOME;$(id)",""],"workingDirectory":"sub","inheritEnvironment":false,"environment":{"PATH":"../tools:/bin:/usr/bin","SDKROOT":"caller-sdk","TOKEN":"do-not-log-me"}}"#)
+        let tools = project.root.appendingPathComponent("tools")
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: project.root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let capture = tools.appendingPathComponent("capture")
+        try Data("#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" \"$1\" \"$2\" \"$3\" \"$SDKROOT\" > \"$APELIN_PROJECT_ROOT/captured\"\n".utf8).write(to: capture)
+        XCTAssertEqual(chmod(capture.path, 0o755), 0)
+        let (task, events) = try build(project.id)
+        XCTAssertEqual(events.state, "succeeded", "\(events.last as Any)")
+        let lines = try String(contentsOf: project.root.appendingPathComponent("captured"), encoding: .utf8)
+        XCTAssertEqual(lines, project.root.appendingPathComponent("sub").path + "\n3\na b\n$HOME;$(id)\n\ncaller-sdk\n")
+        let command = try metadata("command.json", taskID: task, projectID: project.id)
+        XCTAssertEqual(command["mode"] as? String, "executable")
+        XCTAssertEqual(command["workingDirectory"] as? String, "sub")
+        XCTAssertTrue((command["environmentNames"] as? [String] ?? []).contains("TOKEN"))
+        XCTAssertFalse(String(describing: command).contains("do-not-log-me"))
+        XCTAssertFalse(events.logLines.joined().contains("do-not-log-me"))
+        XCTAssertTrue((command["environmentNames"] as? [String] ?? []).contains("APELIN_BUILD_ID"))
+        XCTAssertEqual(try metadata("result.json", taskID: task, projectID: project.id)["category"] as? String, "succeeded")
+    }
+
+    func testExplicitShellCAndZeroPackagesSucceed() throws {
+        let project = try workspace(script: "", external: #"{"shellCommand":"printf '%s' shell > result.txt; printf '%s' output","shell":"/bin/sh","inheritEnvironment":false}"#)
+        let (_, events) = try build(project.id)
+        XCTAssertEqual(events.state, "succeeded")
+        XCTAssertEqual(try String(contentsOf: project.root.appendingPathComponent("result.txt"), encoding: .utf8), "shell")
+        XCTAssertEqual(events.last?["artifactIDs"], .array([]))
+        XCTAssertEqual(events.payloads("artifactDiscovery").first?["count"]?.doubleValue, 0)
+        XCTAssertTrue(events.payloads("artifact").isEmpty)
+    }
+
+    func testMultiPackageDiscoveryKeepsRealArchitecturesAndSnapshots() throws {
+        let a = try package(.roothide), b = try package(.rootless, id: "com.example.second")
+        let project = try workspace(script: "mkdir -p out/nested\ncp \"$1\" out/a.deb\ncp \"$2\" out/nested/b.deb\ncp \"$1\" out/ignored.pkg\n", external: #"{"script":"apelin/build.sh","arguments":["\#(a.path)","\#(b.path)"],"artifactDirectories":["out"],"artifactPatterns":["*.deb"]}"#)
+        let (task, events) = try build(project.id)
+        XCTAssertEqual(events.state, "succeeded", "\(events.last as Any)")
+        let ids = try XCTUnwrap(events.last?["artifactIDs"]).decode([String].self)
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(Set(ids).count, 2)
+        XCTAssertFalse(ids.contains(task.rawValue))
+        XCTAssertTrue(ids.allSatisfy { UUID(uuidString: $0) != nil })
+        XCTAssertNil(events.last?["artifactID"])
+        XCTAssertEqual(events.payloads("artifact").count, 2)
+        let records = try ids.map { try ArtifactStore(store: worker.store).load($0) }
+        XCTAssertEqual(Set(records.map(\.architecture)), ["iphoneos-arm64", "iphoneos-arm64e"])
+        XCTAssertEqual(Set(records.map(\.bootstrap)), ["roothide", "rootless"])
+        XCTAssertTrue(records.allSatisfy { ($0.architecture == "iphoneos-arm64e") == ($0.bootstrap == "roothide") })
+        XCTAssertTrue(records.allSatisfy { $0.buildID == task.rawValue && $0.loadCheck == nil && $0.path.contains("/artifacts/") })
+        try FileManager.default.removeItem(at: project.root.appendingPathComponent("out"))
+        for record in records { XCTAssertEqual(record.digest, try CanonicalJSON.sha256Tag(Data(contentsOf: URL(fileURLWithPath: record.path)))) }
+    }
+
+    func testDefaultPackageDirectorySupportsMultipleArtifactsAndResumeNeverReplaysCommand() throws {
+        let deb = try package(.roothide)
+        let project = try workspace(script: "cp \"$1\" \"$APELIN_PACKAGE_DIR/a.deb\"\ncp \"$1\" \"$APELIN_PACKAGE_DIR/b.deb\"\n", external: #"{"script":"apelin/build.sh","arguments":["\#(deb.path)"]}"#)
+        let (task, first) = try build(project.id)
+        XCTAssertEqual(first.state, "succeeded")
+        let oldIDs = try XCTUnwrap(first.last?["artifactIDs"]).decode([String].self)
+        XCTAssertEqual(oldIDs.count, 2)
+        let original = worker.store.workDirectory(projectID: project.id, buildID: task.rawValue)
+        let oldLog = try Data(contentsOf: original.appendingPathComponent("build.log"))
+        let recordBytes = try oldIDs.map { try Data(contentsOf: ArtifactStore(store: worker.store).url(of: $0)) }
+        try Data("echo replayed > replayed.txt\n".utf8).write(to: project.root.appendingPathComponent("apelin/build.sh"))
+        XCTAssertThrowsError(try worker.buildStart(BuildStartRequest(projectID: project.id), taskID: task, resumed: true) { _, _, _ in }) {
+            XCTAssertEqual(($0 as? ApelinError)?.code, .conflict)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: project.root.appendingPathComponent("replayed.txt").path))
+        XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent("build.log")), oldLog)
+        for (id, bytes) in zip(oldIDs, recordBytes) {
+            XCTAssertEqual(try Data(contentsOf: ArtifactStore(store: worker.store).url(of: id)), bytes)
+        }
+        // Recovery is an explicit fresh invocation, not silent replay of the interrupted task.
+        let (_, fresh) = try build(project.id)
+        XCTAssertEqual(fresh.state, "succeeded")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: project.root.appendingPathComponent("replayed.txt").path))
+    }
+
+    func testSameProjectConcurrentBuildReturnsConflictAndOtherProjectCanRun() throws {
+        let project = try workspace(script: "sleep 30\n")
+        let task = TaskID.make(), first = BuildEvents()
+        try worker.buildStart(BuildStartRequest(projectID: project.id), taskID: task) { first.append($0, $1, $2) }
+        defer { worker.cancel(task) }
+        XCTAssertThrowsError(try worker.buildStart(BuildStartRequest(projectID: project.id), taskID: TaskID.make()) { _, _, _ in }) {
+            XCTAssertEqual(($0 as? ApelinError)?.code, .conflict)
+        }
+        let unrelated = try workspace(script: "printf independent\n")
+        XCTAssertEqual(try build(unrelated.id).1.state, "succeeded")
+        worker.cancel(task)
+        XCTAssertEqual(first.finished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(first.state, "cancelled")
+        try Data("exit 0\n".utf8).write(to: project.root.appendingPathComponent("apelin/build.sh"))
+        XCTAssertEqual(try build(project.id).1.state, "succeeded")
+    }
+
+    func testApprovedExternalSnapshotRejectsChangesBeforeRunningAndAcceptsFormattingDifferences() throws {
+        let project = try workspace(script: "printf ran > ran.txt\n", external: #"{"script":"apelin/build.sh","environment":{"TOKEN":"current-secret"}}"#)
+        for approved in [
+            #"{"script":"apelin/build.sh","environment":{"TOKEN":"old-secret"}}"#,
+            #"{"shellCommand":"printf replaced"}"#,
+            "{invalid", "null",
+        ] {
+            var request = BuildStartRequest(projectID: project.id)
+            request.approvedExternalJSON = approved
+            let task = TaskID.make()
+            XCTAssertThrowsError(try worker.buildStart(request, taskID: task) { _, _, _ in XCTFail("rejected build must not emit execution events") }) {
+                XCTAssertEqual(($0 as? ApelinError)?.code, .conflict)
+                XCTAssertFalse(String(describing: $0).contains("old-secret"))
+                XCTAssertFalse(String(describing: $0).contains("current-secret"))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: project.root.appendingPathComponent("ran.txt").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: worker.store.workDirectory(projectID: project.id, buildID: task.rawValue).path))
+        }
+        var approved = BuildStartRequest(projectID: project.id)
+        approved.approvedExternalJSON = "{\n  \"environment\": {\"TOKEN\": \"current-secret\"},\n  \"script\": \"apelin/build.sh\"\n}"
+        let (_, events) = try runWorkerBuild(worker, approved)
+        XCTAssertEqual(events.state, "succeeded")
+        XCTAssertEqual(try String(contentsOf: project.root.appendingPathComponent("ran.txt"), encoding: .utf8), "ran")
+        // The normal application path deliberately has no agent approval snapshot.
+        XCTAssertEqual(try build(project.id).1.state, "succeeded")
+    }
+
+    func testFailedBuildSetupReleasesProjectLease() throws {
+        let project = try workspace(script: "exit 0\n", external: nil)
+        XCTAssertThrowsError(try worker.buildStart(BuildStartRequest(projectID: project.id), taskID: TaskID.make()) { _, _, _ in }) {
+            XCTAssertEqual(($0 as? ApelinError)?.code, .badRequest)
+        }
+        try editManifest(at: project.root) { $0["external"] = ["script": "apelin/build.sh"] }
+        XCTAssertEqual(try build(project.id).1.state, "succeeded")
+    }
+
+    func testUnchangedOldPackagesAreNotCollectedButChangedDigestIs() throws {
+        let a = try package(.roothide), b = try package(.rootless)
+        let project = try workspace(script: "exit 0\n", external: #"{"script":"apelin/build.sh","artifactDirectories":["out"]}"#)
+        let out = project.root.appendingPathComponent("out")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let existing = out.appendingPathComponent("old.deb")
+        try FileManager.default.copyItem(at: a, to: existing)
+        let (_, first) = try build(project.id)
+        XCTAssertEqual(first.state, "succeeded")
+        XCTAssertEqual(first.last?["artifactIDs"], .array([]))
+        try Data("cp \"$1\" out/old.deb\n".utf8).write(to: project.root.appendingPathComponent("apelin/build.sh"))
+        try editManifest(at: project.root) { object in
+            var declaration = try XCTUnwrap(object["external"] as? [String: Any])
+            declaration["arguments"] = [b.path]
+            object["external"] = declaration
+        }
+        let (_, second) = try build(project.id)
+        XCTAssertEqual(second.state, "succeeded")
+        let record = try ArtifactStore(store: worker.store).load(try second.artifact().artifactID)
+        XCTAssertEqual(record.architecture, "iphoneos-arm64")
+    }
+
+    func testDiscoveryRejectsSymbolicFilesAndRoots() throws {
+        let a = try package(.roothide)
+        for script in [
+            "ln -s \"$1\" \"$APELIN_PACKAGE_DIR/link.deb\"\n",
+            "mkdir -p real; cp \"$1\" real/a.deb; ln -s real out\n",
+        ] {
+            let project = try workspace(script: script, external: #"{"script":"apelin/build.sh","arguments":["\#(a.path)"],"artifactDirectories":["out"]}"#)
+            let (_, events) = try build(project.id)
+            XCTAssertEqual(events.state, "failed", "\(events.last as Any)")
+            XCTAssertEqual(events.last?["category"]?.stringValue, "artifactDiscovery")
+            XCTAssertEqual(events.payloads("artifactDiscovery").first?["status"]?.stringValue, "failed")
+            XCTAssertTrue(events.payloads("artifact").isEmpty)
+        }
+    }
+
+    func testDiscoveryCannotEscapeThroughMissingLeafUnderLink() throws {
+        let directory = scratch.appendingPathComponent("discovery")
+        let outside = scratch.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("link"), withDestinationURL: outside)
+        XCTAssertThrowsError(try ExternalBuild.snapshot([directory.appendingPathComponent("link/missing")], patterns: ["*.deb"], cancellation: BuildCancellation()))
+    }
+
+    func testTimeoutAndCancellationHaveDifferentTerminalStates() throws {
+        let project = try workspace(script: "sleep 30 & wait\n", external: #"{"script":"apelin/build.sh","timeoutSeconds":1}"#)
+        let (task, timeout) = try build(project.id)
+        XCTAssertEqual(timeout.state, "failed")
+        XCTAssertEqual(timeout.last?["category"]?.stringValue, "timeout")
+        XCTAssertEqual(try metadata("result.json", taskID: task, projectID: project.id)["category"] as? String, "timeout")
+        let events = BuildEvents(), cancelled = TaskID.make()
+        try worker.buildStart(BuildStartRequest(projectID: project.id), taskID: cancelled) { events.append($0, $1, $2) }
+        worker.cancel(cancelled)
+        XCTAssertEqual(events.finished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(events.state, "cancelled")
+    }
+
+    func testRawLogIsCompleteWhileOutputAndLineBuffersAreBounded() throws {
+        let cancellation = BuildCancellation()
+        let invocation = ToolInvocation(executable: "/bin/sh", arguments: ["-c", "dd if=/dev/zero bs=65536 count=40 2>/dev/null; printf tail"], workingDirectory: scratch.path, environment: ["PATH": "/bin:/usr/bin"])
+        var raw = Data(), largestLine = 0
+        let result = try ToolRunner.run(invocation, cancellation: cancellation, onLine: { largestLine = max(largestLine, $0.utf8.count) }, onData: { raw.append($0) })
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(raw.count, 40 * 65536 + 4)
+        XCTAssertLessThanOrEqual(result.output.utf8.count, ToolRunner.outputLimit)
+        XCTAssertLessThanOrEqual(largestLine, ToolRunner.lineLimit)
+        XCTAssertTrue(result.output.hasSuffix("tail"))
+
+        let project = try workspace(script: "printf 'one\\n'; printf two >&2; printf '\\377'\n")
+        let (task, events) = try build(project.id)
+        XCTAssertEqual(events.state, "succeeded")
+        let work = worker.store.workDirectory(projectID: project.id, buildID: task.rawValue)
+        XCTAssertEqual(try Data(contentsOf: work.appendingPathComponent("build.log")), Data([111, 110, 101, 10, 116, 119, 111, 255]))
+    }
+
+    func testMissingExecutableIsStructuredAndDoesNotLeakEnvironment() throws {
+        let project = try workspace(script: "", external: #"{"executable":"not-an-apelin-tool","inheritEnvironment":false,"environment":{"PATH":"/definitely/missing","TOKEN":"secret-value"}}"#)
+        let (task, events) = try build(project.id)
+        XCTAssertEqual(events.state, "failed")
+        XCTAssertEqual(events.last?["category"]?.stringValue, "launch")
+        XCTAssertFalse(String(describing: events.last).contains("secret-value"))
+        XCTAssertTrue(events.last?["message"]?.stringValue?.contains("not-an-apelin-tool") == true)
+        let result = try metadata("result.json", taskID: task, projectID: project.id)
+        XCTAssertEqual(result["errno"] as? Int, Int(ENOENT))
+        XCTAssertEqual(result["workingDirectory"] as? String, ".")
+        XCTAssertEqual(result["inheritEnvironment"] as? Bool, false)
+        XCTAssertEqual(result["terminationReason"] as? String, "error")
+        XCTAssertNotNil(result["startTime"])
+        XCTAssertNotNil(result["finishTime"])
+        XCTAssertFalse(String(describing: result).contains("secret-value"))
+    }
+
+    func testEnvironmentInheritanceIsOptionalAndManagedPreparationIsOptIn() throws {
+        let project = try workspace(script: "exit 0\n")
+        var inputs = ExternalBuild.Inputs(buildID: UUID().uuidString, projectID: project.id, projectRoot: project.root, declaration: ExternalBuildDeclaration(script: "apelin/build.sh"), configuration: .debug, bootstrap: .roothide, workDirectory: scratch.appendingPathComponent("env-work"), installRoot: "/", home: scratch.path)
+        let packages = scratch.appendingPathComponent("packages"), temporary = scratch.appendingPathComponent("temporary")
+        func environment() -> [String: String] {
+            ExternalBuild.environment(inputs, projectRoot: project.root.path, packages: packages, temporary: temporary)
+        }
+        if let inheritedPATH = ProcessInfo.processInfo.environment["PATH"] { XCTAssertEqual(environment()["PATH"], inheritedPATH) }
+        inputs.declaration.inheritEnvironment = false
+        let isolated = environment()
+        XCTAssertNil(isolated["SDKROOT"])
+        XCTAssertNil(isolated["APELIN_TOOLCHAIN_BIN"])
+        XCTAssertEqual(isolated["APELIN_BUILD_ID"], inputs.buildID)
+        inputs.declaration.useManagedEnvironment = true
+        // This fixture has no registry. Opt-in preparation is optional, never a registry requirement.
+        XCTAssertNotNil(environment()["PATH"])
+        let prepared = ExternalBuild.preparedEnvironment(inputs, projectRoot: project.root.path, packages: packages, temporary: temporary)
+        XCTAssertEqual(prepared.metadata["requested"] as? Bool, true)
+        XCTAssertNil(prepared.metadata["toolchain"])
+        XCTAssertNil(prepared.metadata["sdk"])
+        inputs.declaration.environment = ["PATH": "/custom/bin", "SDKROOT": "configured-sdk"]
+        XCTAssertEqual(environment()["PATH"], "/custom/bin")
+        XCTAssertEqual(environment()["SDKROOT"], "configured-sdk")
+    }
+
+    func testLegacyBuildIDAndLifecycleMetadataDoNotRequireBinaryMarker() throws {
+        let project = try workspace(script: "set -eu\n: \"${APELIN_BUILD_ID:?}\"\nprintf '%s' \"$APELIN_BUILD_ID\" > identity.txt\n", external: #"{"script":"apelin/build.sh","inheritEnvironment":false,"useManagedEnvironment":true}"#)
+        let (task, events) = try build(project.id)
+        XCTAssertEqual(events.state, "succeeded")
+        XCTAssertEqual(try String(contentsOf: project.root.appendingPathComponent("identity.txt"), encoding: .utf8), task.rawValue)
+        let command = try metadata("command.json", taskID: task, projectID: project.id)
+        let managed = try XCTUnwrap(command["managedEnvironment"] as? [String: Any])
+        XCTAssertEqual(managed["requested"] as? Bool, true)
+        XCTAssertNil(managed["toolchain"])
+        XCTAssertNil(managed["sdk"])
+        let result = try metadata("result.json", taskID: task, projectID: project.id)
+        XCTAssertEqual(result["terminationReason"] as? String, "exit")
+        XCTAssertEqual(result["exitStatus"] as? Int, 0)
+        let formatter = ISO8601DateFormatter()
+        let started = try XCTUnwrap((command["startTime"] as? String).flatMap { formatter.date(from: $0) })
+        let finished = try XCTUnwrap((result["finishTime"] as? String).flatMap { formatter.date(from: $0) })
+        XCTAssertGreaterThanOrEqual(finished, started)
+    }
+
+    func testSpawnFailureRetainsErrnoWithoutEchoingArgv() throws {
+        let project = try workspace(script: "", external: #"{"executable":"./invalid","arguments":["secret-argument"],"inheritEnvironment":false}"#)
+        let invalid = project.root.appendingPathComponent("invalid")
+        try Data("not an executable image\n".utf8).write(to: invalid)
+        XCTAssertEqual(chmod(invalid.path, 0o755), 0)
+        let (task, events) = try build(project.id)
+        XCTAssertEqual(events.state, "failed")
+        XCTAssertEqual(events.last?["category"]?.stringValue, "launch")
+        let result = try metadata("result.json", taskID: task, projectID: project.id)
+        XCTAssertEqual(result["operation"] as? String, "posix_spawn")
+        XCTAssertNotNil(result["errno"])
+        XCTAssertNotNil(result["systemReason"])
+        XCTAssertFalse(String(describing: result).contains("secret-argument"))
+        XCTAssertFalse(events.logLines.joined().contains("secret-argument"))
+    }
+
+    func testFinishedTimeoutDoesNotCancelTheNextToolAndLogFailureReapsGroup() throws {
+        let cancellation = BuildCancellation()
+        let quick = ToolInvocation(executable: "/bin/sh", arguments: ["-c", "printf ready"], workingDirectory: scratch.path, environment: ["PATH": "/bin:/usr/bin"])
+        let first = try cancellation.withTimeout(0.1, failure: ExternalBuild.Failure(category: "timeout", description: "late timer")) {
+            try ToolRunner.run(quick, cancellation: cancellation)
+        }
+        XCTAssertEqual(first.status, 0)
+        var next = quick
+        next.arguments = ["-c", "sleep 0.3; printf next"]
+        XCTAssertEqual(try ToolRunner.run(next, cancellation: cancellation).output, "next")
+        enum WriteFailure: Error { case full }
+        next.arguments = ["-c", "printf data; sleep 30 & wait"]
+        let started = Date()
+        XCTAssertThrowsError(try ToolRunner.run(next, cancellation: BuildCancellation(), onData: { _ in throw WriteFailure.full })) {
+            XCTAssertTrue($0 is WriteFailure)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    func testExistingWorkDirectoryIsNotDeletedOrFollowed() throws {
+        let project = try workspace(script: "exit 0\n")
+        let outside = scratch.appendingPathComponent("preserved")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let sentinel = outside.appendingPathComponent("sentinel")
+        try Data("keep".utf8).write(to: sentinel)
+        let work = scratch.appendingPathComponent("linked-work")
+        try FileManager.default.createSymbolicLink(at: work, withDestinationURL: outside)
+        let inputs = ExternalBuild.Inputs(buildID: UUID().uuidString, projectID: project.id, projectRoot: project.root, declaration: ExternalBuildDeclaration(script: "apelin/build.sh"), configuration: .debug, bootstrap: .roothide, workDirectory: work, installRoot: "/", home: scratch.path)
+        XCTAssertThrowsError(try ExternalBuild.run(inputs: inputs, store: worker.store, reporter: Collector(), cancellation: BuildCancellation()))
+        XCTAssertEqual(try String(contentsOf: sentinel, encoding: .utf8), "keep")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), ["sentinel"])
+    }
+
     func testTheTimeoutStopsTheScript() throws {
         let project = try workspace(script: "sleep 30\n")
         let inputs = ExternalBuild.Inputs(buildID: TaskID.make().rawValue, projectID: project.id, projectRoot: project.root, declaration: ExternalBuildDeclaration(script: "apelin/build.sh"), configuration: .debug, bootstrap: .roothide, workDirectory: scratch.appendingPathComponent("timeout-work"), installRoot: "/", home: scratch.appendingPathComponent("home").path, timeout: 1)
         let started = Date()
         XCTAssertThrowsError(try ExternalBuild.run(inputs: inputs, store: worker.store, reporter: Collector(), cancellation: BuildCancellation())) {
-            XCTAssertEqual("\($0)", "apelin/build.sh ran past 1 seconds and was stopped")
+            XCTAssertEqual(($0 as? ExternalBuild.Failure)?.category, "timeout")
+            XCTAssertFalse($0 is BuildCancelled)
         }
         XCTAssertLessThan(Date().timeIntervalSince(started), 15)
     }

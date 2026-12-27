@@ -99,15 +99,32 @@ enum AgentEnvironmentRules {
 enum AgentExternalBuildRules {
     static let detailKey = "externalBuild"
 
-    static func covers(_ build: BuildStartRequest, asked: JSONValue) -> Bool {
-        guard let detail = AgentApprovals.detail(asked, tool: .projectBuild, key: detailKey) else { return false }
+    static func covers(_ build: BuildStartRequest, asked: JSONValue, external: JSONValue) -> Bool {
+        guard let detail = AgentApprovals.detail(asked, tool: .projectBuild, key: detailKey),
+              let script = externalScript(external), detail["script"]?.stringValue == script,
+              let shown = detail["externalJSON"]?.stringValue,
+              let currentDigest = try? ExternalProfileDigest.digest(external),
+              shown == currentDigest else { return false }
         return matches(detail, [("projectID", build.projectID), ("configuration", build.configuration.rawValue), ("bootstrap", build.bootstrap?.rawValue)])
+    }
+
+    static func externalScript(_ external: JSONValue) -> String? {
+        let modes = ["script", "executable", "shellCommand"].filter { external[$0] != nil }
+        guard modes.count == 1, let script = external[modes[0]]?.stringValue,
+              !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !script.utf8.contains(0) else { return nil }
+        return script
     }
 
     static func authorize(_ build: BuildStartRequest, session: String?, registry: TaskRegistry) async -> ApelinError? {
         await AgentApprovals.requireApproval(
             session, registry, onlyWhenAsking: false,
-            covers: { _, asked in covers(build, asked: asked) },
+            covers: { entry, asked in
+                guard build.projectID == entry.project.id || build.projectID == entry.project.name,
+                      let manifest = try? AgentProjects.readManifest(entry.project.path + "/apelin-project.json"),
+                      let external = manifest["external"] else { return false }
+                return covers(build, asked: asked, external: external)
+            },
             refusal: "approval required: the user has not approved this build of the workspace \(build.projectID), which runs its own build script",
         )
     }

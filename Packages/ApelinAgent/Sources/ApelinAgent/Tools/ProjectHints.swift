@@ -1,3 +1,4 @@
+import enum ApelinProtocol.ExternalProfileDigest
 import Foundation
 
 /// Reads `apelin-project.json` safely (`O_NOFOLLOW`, bounded) to detect build
@@ -8,17 +9,38 @@ enum ProjectBuildSystem: Equatable {
 
     static let manifestFile = "apelin-project.json"
     static let maxManifestBytes = 1 << 20
-    static let externalBuildRefusal = "This workspace declares no build yet. Write a script in the project that builds the package with the repository's own tools and writes one .deb into $APELIN_PACKAGE_DIR, then declare it in apelin-project.json as \"external\": {\"script\": \"<its path>\"}; read the apelin-external-build skill first."
+    static let externalBuildRefusal = "This workspace declares no unambiguous external command yet. Edit apelin-project.json with file_edit to declare external with exactly one of script, executable or shellCommand; read the apelin-external-build skill first. An existing package needs no build: use apelin_artifact_import with a current-project-relative path, then install its artifact ID and digest."
 
     static func read(in root: ScopedRoot) -> ProjectBuildSystem {
         guard let manifest = manifest(in: root) else { return .apelin }
-        return (manifest["kind"] as? String == "workspace" || manifest["buildSystem"] as? String == "external") ? .external : .apelin
+        if let explicit = manifest["buildSystem"] as? String {
+            switch explicit {
+            case "internal": return .apelin
+            case "external": return .external
+            default: break
+            }
+        }
+        return manifest["kind"] as? String == "workspace" ? .external : .apelin
     }
 
     static func externalScript(in root: ScopedRoot) -> String? {
-        guard let external = manifest(in: root)?["external"] as? [String: Any],
-              let script = external["script"] as? String, !script.isEmpty else { return nil }
-        return script
+        guard read(in: root) == .external,
+              let external = manifest(in: root)?["external"] as? [String: Any] else { return nil }
+        // Keep legacy script display stable. The host's AgentExternalBuildRules must
+        // select the same raw value for executable and shellCommand approvals.
+        let modes = ["script", "executable", "shellCommand"].filter { external[$0] != nil }
+        guard modes.count == 1, let value = external[modes[0]] as? String,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !value.utf8.contains(0) else { return nil }
+        return value
+    }
+
+    /// Legacy wire name: contains only sha256:<hex> of sorted, unescaped JSON,
+    /// never the external declaration or plaintext environment values.
+    static func externalJSON(in root: ScopedRoot) -> String? {
+        guard read(in: root) == .external,
+              let external = manifest(in: root)?["external"] as? [String: Any] else { return nil }
+        return try? ExternalProfileDigest.digest(object: external)
     }
 
     static func manifest(in root: ScopedRoot) -> [String: Any]? {

@@ -414,6 +414,7 @@ actor EventRelay {
         case let .descriptionChanged(kind, digest, diff): return .object(["descriptionChanged": .object(["kind": .string(kind.rawValue), "digest": .string(digest), "diff": .string(diff)])])
         case let .command(v): return tagged("command", v)
         case let .rootCommand(v): return tagged(RunCodeApproval.rootCommandDetail, v)
+        case let .artifactInstall(id, digest): return .object(["artifactInstall": .object(["artifactID": .string(id), "digest": .string(digest)])])
         case let .packageRemoval(id): return .object(["packageRemoval": .object(["installationID": .string(id)])])
         case let .gitPush(remote, branch): return .object(["gitPush": object(("remote", .string(remote)), ("branch", branch.map(ApelinCore.JSONValue.string)))])
         case let .forcePush(v): return tagged("forcePush", v)

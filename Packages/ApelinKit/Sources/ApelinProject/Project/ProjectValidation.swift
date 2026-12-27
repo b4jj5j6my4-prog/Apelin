@@ -4,10 +4,39 @@ public enum ProjectValidation {
     public static let schema = SchemaValidator(schema: try! StrictJSON.parse(Data(EmbeddedSchemas.project.utf8)))
     public static let schemaText = JSONWriter.indented(try! StrictJSON.parse(Data(EmbeddedSchemas.project.utf8))) + "\n"
 
+    /// A validation/decoding projection only: callers retain the original document when
+    /// saving or switching modes. Dormant external settings are not executed or resolved.
+    /// Only these two known metadata members are removed; all other members still pass
+    /// through the existing strict v1 schema. Explicit internal never supplies missing
+    /// products, package, environment, or a different project kind for a workspace.
+    static func internalDescription(_ document: JSONDocument) throws -> JSONDocument {
+        guard var object = document.objectValue else { return document }
+        if let mode = object["buildSystem"] {
+            guard let text = mode.stringValue, ["internal", "external"].contains(text) else {
+                throw ProjectInvalid(errors: ["/buildSystem: must be internal or external"])
+            }
+        }
+        if let external = object["external"] {
+            guard let declaration = external.objectValue else {
+                throw ProjectInvalid(errors: ["/external: must be an object"])
+            }
+            let unknown = declaration.keys.filter { !ExternalBuildDeclaration.members.contains($0) }
+            guard unknown.isEmpty else {
+                throw ProjectInvalid(errors: unknown.map { "/external/\($0): is not a member of external" })
+            }
+        }
+        object["buildSystem"] = nil
+        object["external"] = nil
+        return .object(object)
+    }
+
     public static func errors(_ document: JSONDocument) -> [String] {
-        let errors = schema.errors(document)
-        guard errors.isEmpty else { return errors }
-        do { return try semanticErrors(ProjectDocument(document: document)) }
+        do {
+            let projected = try internalDescription(document)
+            let errors = schema.errors(projected)
+            guard errors.isEmpty else { return errors }
+            return try semanticErrors(ProjectDocument(document: projected))
+        } catch let problem as ProjectInvalid { return problem.errors }
         catch { return ["/: \(error)"] }
     }
 

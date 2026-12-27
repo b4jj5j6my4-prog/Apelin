@@ -41,6 +41,13 @@ struct HostClientTests {
             try fake.onTask(.installPackage, kind: .install, taskID: "tx-c", events: [("conflict", ApelinCore.JSONValue(encoding: conflict)), stateEvent(.failed, "package conflicts")])
             let installed = try await host.install(artifactID: "art-1", artifactDigest: "sha256:00")
             #expect(!installed.succeeded && installed.conflicts == [conflict])
+            let request = try #require(fake.requests(InstallPackageRequest.self).last)
+            let intent = try #require(request.requestID)
+            #expect(UUID(uuidString: intent) != nil && intent == intent.lowercased())
+            #expect(request.artifactID == "art-1" && request.digest == "sha256:00")
+            _ = try await host.install(artifactID: "art-1", artifactDigest: "sha256:00")
+            let nextIntent = try #require(fake.requests(InstallPackageRequest.self).last?.requestID)
+            #expect(UUID(uuidString: nextIntent) != nil && nextIntent != intent)
 
             fake.on(.installationList, reply: InstallationListResponse(installations: [InstallationSummary(installationID: "i1", packageID: "com.clock", version: "1.0", projectID: other.id, installedAt: Date(), removable: true)]))
             #expect(try await host.installations().installations.first?.project == "Clock")

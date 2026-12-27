@@ -2,7 +2,8 @@ import ApelinCore
 import ApelinProtocol
 import Foundation
 
-/// Host-private Confirm-mode approval ledger (`<state>/approvals/`, 0700) plus per-session modes and single-use removal grants.
+/// Host-private description ledger (`<state>/approvals/`, 0700), per-session modes,
+/// and single-use install/removal grants. Artifact installs require approval in every mode.
 actor ApprovalLedger {
     struct ProjectLedger: Codable, Equatable {
         var templates: [ApprovalDescriptionKind: String] = [:]
@@ -29,6 +30,22 @@ actor ApprovalLedger {
     private var modes: [String: ApprovalMode] = [:]
     private var removals: [String: Set<String>] = [:]
 
+    struct ArtifactInstallGrant: Equatable {
+        var session: String
+        var approvalID: String
+        var artifactID: String
+        var digest: String
+    }
+
+    private struct ArtifactInstallApproval {
+        var grant: ArtifactInstallGrant
+        var available: Bool
+    }
+
+    // Keep spent/revoked approval IDs until the session ends: relaying the same
+    // approval again must not mint a second install, even after consumption.
+    private var artifactInstalls: [String: [String: ArtifactInstallApproval]] = [:]
+
     init(directory: URL) {
         self.directory = directory
     }
@@ -40,7 +57,7 @@ actor ApprovalLedger {
     }
 
     func forgetSession(_ session: String) {
-        modes[session] = nil; removals[session] = nil
+        modes[session] = nil; removals[session] = nil; artifactInstalls[session] = nil
     }
 
     func mode(session: String?) -> ApprovalMode {
@@ -54,6 +71,44 @@ actor ApprovalLedger {
 
     func takeRemoval(installationID: String, session: String) -> Bool {
         removals[session]?.remove(installationID) != nil
+    }
+
+    func allowArtifactInstall(artifactID: String, digest: String, approvalID: String, session: String) throws -> ArtifactInstallGrant? {
+        guard ArtifactRegistry.validID(artifactID), !approvalID.isEmpty, !session.isEmpty,
+              let digest = InstallDigest.normalized(digest)
+        else { throw ApelinError(.badRequest, "an install approval names an artifact and its SHA-256") }
+        guard artifactInstalls[session]?[approvalID] == nil else { return nil }
+        let grant = ArtifactInstallGrant(session: session, approvalID: approvalID, artifactID: artifactID, digest: digest)
+        artifactInstalls[session, default: [:]][approvalID] = ArtifactInstallApproval(grant: grant, available: true)
+        return grant
+    }
+
+    func takeArtifactInstall(artifactID: String, digest: String, session: String) -> Bool {
+        guard let digest = InstallDigest.normalized(digest),
+              let approvalID = artifactInstalls[session]?.keys.sorted().first(where: {
+                  guard let approval = artifactInstalls[session]?[$0] else { return false }
+                  return approval.available && approval.grant.artifactID == artifactID && approval.grant.digest == digest
+              })
+        else { return false }
+        artifactInstalls[session]?[approvalID]?.available = false
+        return true
+    }
+
+    func revokeArtifactInstall(approvalID: String, session: String) {
+        artifactInstalls[session]?[approvalID]?.available = false
+    }
+
+    func withdrawArtifactInstall(_ grant: ArtifactInstallGrant) {
+        guard artifactInstalls[grant.session]?[grant.approvalID]?.grant == grant else { return }
+        artifactInstalls[grant.session]?[grant.approvalID]?.available = false
+    }
+
+    // A rejected worker relay may be retried because no invocation was accepted.
+    // Never restore an approval that an install consumed while the relay awaited.
+    func rollbackArtifactInstall(_ grant: ArtifactInstallGrant) {
+        guard let approval = artifactInstalls[grant.session]?[grant.approvalID],
+              approval.grant == grant, approval.available else { return }
+        artifactInstalls[grant.session]?[grant.approvalID] = nil
     }
 
     // MARK: Digests

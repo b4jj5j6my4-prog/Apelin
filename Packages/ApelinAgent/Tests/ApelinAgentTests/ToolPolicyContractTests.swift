@@ -14,11 +14,11 @@ struct ToolPolicyContractTests {
         let projectOnlyExpected: Set<AgentToolName> = [
             .gitStatus, .gitDiff, .gitStage, .gitUnstage, .gitCommit, .gitInit,
             .gitFetch, .gitPull, .gitPush, .gitClone, .gitSquash, .projectSetEnvironment,
-            .gitRemoteList, .gitRemoteSet, .gitRemoteRemove, .gitResetToRemote, .packageRelease,
+            .gitRemoteList, .gitRemoteSet, .gitRemoteRemove, .gitResetToRemote, .packageRelease, .artifactImport,
         ]
         let sensitiveReadsExpected: Set<AgentToolName> = [.screenCapture, .screenReadTree, .webFetch]
         let neverSessionScope: Set<AgentToolName> = [
-            .packageRemove, .gitPush, .toolchainSetup, .sdkImport, .skillSave, .skillRemove,
+            .packageInstall, .packageRemove, .gitPush, .toolchainSetup, .sdkImport, .skillSave, .skillRemove,
             .feedbackSend, .gitCreateRepository, .gitForkRepository, .projectDelete, .packagePublish,
             .packageRelease, .feedbackEdit, .gitCreateIssue, .gitCommentIssue, .gitRunWorkflow,
             .gitSquash, .gitResetToRemote,
@@ -54,6 +54,7 @@ struct ToolPolicyContractTests {
         let nonSessionDetails: [ApprovalDetail] = [
             .descriptionChanged(kind: .build, digest: "d", diff: ""),
             .rootCommand(.argv(["id"])),
+            .artifactInstall(artifactID: "a", digest: "d"),
             .packageRemoval(installationID: "i"),
             .gitPush(remote: "origin", branch: "main"),
             .forcePush(ForcePushApproval(projectID: "p", remote: "origin", url: nil, branch: "main", expectedCommit: "a", localCommit: "b", localSubject: "s", overwritten: [], overwrittenCount: 0)),

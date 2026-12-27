@@ -66,6 +66,10 @@ If Apelin crashes or a build or an installation fails, include the log from Sett
 
 Agent and git credentials are kept in the keychain, on this device only, and never synced. Apelin has no telemetry: your conversations go only to the model provider you signed in to.
 
+## 外部构建与独立软件包
+
+本开发分支新增可配置外部命令、多个构建产物和独立 deb 导入路径；不要求外部工程使用 Apelin 的编译器，也不把构建来源作为安装准入条件。架构、授权、关键包、依赖和冲突检查仍然保留。详细配置、当前后端不支持的操作及尚未完成的真机验收见 [外部工作流](Documents/ExternalWorkflows.md)。本分支尚未完成编译和设备验收，不是已验证的发布版本。
+
 ## Build from Source
 
 Open `Apelin.xcodeproj` in the newest Xcode. To build the packages:

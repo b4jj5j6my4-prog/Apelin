@@ -649,7 +649,7 @@ extension HostClient {
         let errors = diagnostics.filter { $0.severity == .error }, createdMembers: Set = ["missing template", "missing environment"]
         var message = "apelin_project_set_environment failed: the project file did not read (\(errors.map(fieldAndMessage).joined(separator: "; ")))."
         if errors.contains(where: { $0.code == schemaErrorCode && $0.field == "/" && createdMembers.contains($0.message) }) {
-            message += " This apelin-project.json lacks the template and environment only apelin_project_create writes, so it is not an Apelin build description and no toolchain or SDK can be bound to it. An imported or empty workspace keeps \"kind\": \"workspace\" and builds with a script of its own (the apelin-external-build skill); shell_run already has the device's toolchain and SDK."
+            message += " This apelin-project.json lacks the template and environment only apelin_project_create writes, so it is not an internal Apelin build description. An imported or empty workspace keeps \"kind\": \"workspace\" and uses its own external script, executable or shellCommand (apelin-external-build). Configure its environment in external with file_edit; a managed toolchain is optional, not assumed available."
         } else if errors.contains(where: { $0.code == schemaErrorCode }) {
             message += " " + schemaPointer
         }

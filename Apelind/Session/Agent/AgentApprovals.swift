@@ -9,6 +9,7 @@ enum AgentApprovals {
     enum LedgerGrant {
         case description(ApprovalLedger.Grant)
         case removal(installationID: String)
+        case artifactInstall(ApprovalLedger.ArtifactInstallGrant)
     }
 
     private enum RequestedInvocation: Decodable {
@@ -65,7 +66,7 @@ enum AgentApprovals {
     ) async throws -> Reply {
         let sessions = AgentSessionTable.shared
         let entry = await sessions.entry(approve.sessionID)
-        let asked = if let entry, approve.decision == .approve {
+        let asked = if let entry {
             await requested(approve.approvalID, entry: entry, registry: registry)
         } else {
             JSONValue?.none
@@ -76,6 +77,9 @@ enum AgentApprovals {
         }
         let previous = entry?.approvals[approve.approvalID]
         await sessions.record(approve.sessionID, approvalID: approve.approvalID, decision: approve.decision)
+        if approve.decision != .approve {
+            await ledger.revokeArtifactInstall(approvalID: approve.approvalID, session: approve.sessionID)
+        }
         var grant: LedgerGrant?
         var sessionGrant: RunCodeGrant?
         var reached: String?
@@ -123,6 +127,7 @@ enum AgentApprovals {
         switch grant {
         case let .description(granted): try? await ledger.withdrawApproval(granted)
         case let .removal(installationID): _ = await ledger.takeRemoval(installationID: installationID, session: approve.sessionID)
+        case let .artifactInstall(granted): await ledger.rollbackArtifactInstall(granted)
         case nil: break
         }
         return reply
@@ -153,6 +158,17 @@ enum AgentApprovals {
             await requested(approve.approvalID, entry: entry, registry: registry)
         }
         guard let detail = event?["detail"] else { return nil }
+        if event?["tool"]?.stringValue == AgentToolName.packageInstall.rawValue {
+            guard approve.decision == .approve,
+                  let installation = detail["artifactInstall"],
+                  let artifactID = installation["artifactID"]?.stringValue,
+                  let digest = installation["digest"]?.stringValue,
+                  let task = await registry.record(entry.task.taskID), !task.state.isTerminal
+            else { throw ApelinError(.denied, "an install needs a live session and approval of the exact artifact ID and SHA-256") }
+            return try await ledger.allowArtifactInstall(
+                artifactID: artifactID, digest: digest, approvalID: approve.approvalID, session: entry.sessionID
+            ).map(LedgerGrant.artifactInstall)
+        }
         if let changed = detail["descriptionChanged"],
            let kind = changed["kind"]?.stringValue.flatMap(ApprovalDescriptionKind.init(rawValue:)),
            let digest = changed["digest"]?.stringValue

@@ -49,6 +49,7 @@ struct ApprovalPayloadWireTests {
         let pkg = PackagePublishApproval.Package(buildID: "b1", packageID: "com.a.t", version: "1.0", architecture: "iphoneos-arm64e", bootstrap: "roothide", file: "/f.deb", digest: "sha256:aa")
         let cases: [(ApprovalDetail, String, (ApelinCore.JSONValue) -> Bool)] = [
             (.descriptionChanged(kind: .build, digest: "d1", diff: "+x"), "descriptionChanged", { $0["kind"] == .string("build") && $0["digest"] == .string("d1") && $0["diff"] == .string("+x") }),
+            (.artifactInstall(artifactID: "import-1", digest: "sha256:aa"), "artifactInstall", { $0["artifactID"] == .string("import-1") && $0["digest"] == .string("sha256:aa") }),
             (.packageRemoval(installationID: "inst-1"), "packageRemoval", { $0["installationID"] == .string("inst-1") }),
             (.gitPush(remote: "origin", branch: "main"), "gitPush", { $0["remote"] == .string("origin") && $0["branch"] == .string("main") }),
             (.gitPush(remote: "origin", branch: nil), "gitPush", { $0["remote"] == .string("origin") && $0["branch"] == nil }),
@@ -58,7 +59,7 @@ struct ApprovalPayloadWireTests {
             (.toolchainSetup(ToolchainSetupApproval(productID: "082-16", version: "16.4", components: ["c"], sizeBytes: 100)), "toolchainSetup", { $0["productID"] == .string("082-16") && $0["components"] == .array([.string("c")]) }),
             (.sdkImport(SDKImportApproval(source: "OwnGoal", url: "https://github.com/a/sdks.git", branch: "sdk/iPhoneOS18.5", version: "18.5")), "sdkImport", { $0["url"] == .string("https://github.com/a/sdks.git") && $0["branch"] == .string("sdk/iPhoneOS18.5") }),
             (.otherProject(OtherProjectApproval(action: "send", projectID: "p2", projectName: "Other", sessionID: "s2", text: "hi")), "otherProject", { $0["action"] == .string("send") && $0["projectID"] == .string("p2") && $0["text"] == .string("hi") }),
-            (.externalBuild(ExternalBuildApproval(projectID: "p", script: "build.sh", configuration: "release", bootstrap: "roothide")), "externalBuild", { $0["script"] == .string("build.sh") && $0["configuration"] == .string("release") && $0["bootstrap"] == .string("roothide") }),
+            (.externalBuild(ExternalBuildApproval(projectID: "p", script: "build.sh", configuration: "release", bootstrap: "roothide", externalJSON: "sha256:" + String(repeating: "a", count: 64))), "externalBuild", { $0["script"] == .string("build.sh") && $0["configuration"] == .string("release") && $0["bootstrap"] == .string("roothide") && $0["externalJSON"] == .string("sha256:" + String(repeating: "a", count: 64)) }),
             (.skillChange(SkillChangeApproval(action: "save", name: "my-skill", location: "my-skill/SKILL.md", replacing: false, text: "body")), "skillChange", { $0["action"] == .string("save") && $0["name"] == .string("my-skill") }),
             (.projectRename(ProjectRenameApproval(projectID: "p2", folder: "Clock", currentName: "Clock", displayName: "Timer")), "projectRename", { $0["projectID"] == .string("p2") && $0["displayName"] == .string("Timer") }),
             (.feedback(IssueCreateApproval(repository: "owngoal-dev/Apelin", title: "Bug", body: "Steps")), "feedback", { $0["repository"] == .string("owngoal-dev/Apelin") && $0["title"] == .string("Bug") }),

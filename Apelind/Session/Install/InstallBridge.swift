@@ -39,6 +39,12 @@ actor InstallBridge {
         let removal: Bool
     }
 
+    private struct InstallRequestKey: Hashable {
+        var scope: String
+        var requestID: String
+    }
+
+    private var pendingInstallRequests: Set<InstallRequestKey> = []
     private var checkedService = false
     private var pastDatabaseLocks: Set<UUID> = []
     private var startupMaintenanceState: StartupMaintenanceState = .idle
@@ -112,9 +118,28 @@ actor InstallBridge {
         guard let digest = InstallDigest.normalized(request.digest) else {
             throw ApelinError(.badRequest, "digest must be the package's SHA-256: 64 hex digits")
         }
+        let requestKey = try Self.installRequestKey(request.requestID, caller: caller)
+        if let requestKey {
+            guard pendingInstallRequests.insert(requestKey).inserted else {
+                throw ApelinError(.conflict, "this install request is still being prepared; retry the same requestID after it returns")
+            }
+        }
+        defer { if let requestKey { pendingInstallRequests.remove(requestKey) } }
+        if let requestKey, let previous = await installations.installRequest(requestKey.requestID, scope: requestKey.scope) {
+            guard previous.artifactID == request.artifactID,
+                  InstallDigest.normalized(previous.artifactDigest) == digest else {
+                throw ApelinError(.conflict, "this requestID already identifies a different artifact ID or SHA-256; a new install intent needs a new requestID")
+            }
+            guard let taskID = previous.taskID.map(TaskID.init(rawValue:)),
+                  let task = await registry.record(taskID), task.kind == .install else {
+                throw ApelinError(.conflict, "this install request is already recorded, but its task is unavailable; no second installation was started")
+            }
+            // Returning a previous task performs no install and spends no new grant.
+            return TaskHandle(taskID: taskID, kind: .install)
+        }
         let (origin, source, artifact, expectedPackage) = try await resolveSource(request, digest: digest, caller: caller)
         if case let .worker(.agent, session) = caller {
-            try await checkAgentInstall(artifact: artifact, session: session)
+            try await checkAgentInstall(artifact: artifact, digest: digest, session: session)
         }
         try await requireService()
 
@@ -131,8 +156,16 @@ actor InstallBridge {
                 if let expected, expected != control.packageID {
                     throw ApelinError(.conflict, "the package was expected to be \(expected); its control file says \(control.packageID)")
                 }
+                if let expectedVersion = artifact?.version, expectedVersion != control.version {
+                    throw ApelinError(.conflict, "the artifact records version \(expectedVersion), but its control file says \(control.version)")
+                }
+                if let expectedArchitecture = artifact?.imported?.architecture ?? artifact?.architecture,
+                   expectedArchitecture != control.architecture {
+                    throw ApelinError(.conflict, "the artifact records architecture \(expectedArchitecture), but its control file says \(control.architecture ?? "none")")
+                }
+                try Self.checkArchitecture(control.architecture, installRoot: paths.installRoot, dataFolder: paths.dataFolder)
                 (packageID, version) = (control.packageID, control.version)
-            case let (nil, expected?): (packageID, version) = (expected, artifact?.version ?? "")
+            case let (nil, expected?) where artifact?.imported == nil: (packageID, version) = (expected, artifact?.version ?? "")
             default:
                 throw ApelinError(.badRequest, "the package's control file could not be read (gzip, xz or uncompressed control members only)")
             }
@@ -146,6 +179,7 @@ actor InstallBridge {
             projectID: artifact?.projectID, buildID: artifact?.buildID, packageID: packageID, version: version,
             packagingDigest: artifact?.packagingDigest, transactionID: UUID().uuidString.lowercased(),
             taskID: handle.taskID.rawValue, status: .staged, createdAt: now, updatedAt: now, followedSeq: 0,
+            requestID: requestKey?.requestID, requestScope: requestKey?.scope,
         )
         do { try await installations.save(record) }
         catch { unlink(staged.path); await registry.finish(handle.taskID, .failed, message: Self.message(error)); throw error }
@@ -158,6 +192,21 @@ actor InstallBridge {
         return handle
     }
 
+    private static func installRequestKey(_ requestID: String?, caller: Caller) throws -> InstallRequestKey? {
+        guard let requestID else { return nil }
+        guard let uuid = UUID(uuidString: requestID) else {
+            throw ApelinError(.badRequest, "an install requestID must be a UUID")
+        }
+        let scope: String
+        switch caller {
+        case .app: scope = "app"
+        case let .worker(.agent, session?): scope = "agent:" + session
+        case let .worker(.environment, instance): scope = "environment:" + (instance ?? "default")
+        default: throw ApelinError(.denied, "this caller cannot submit an idempotent install request")
+        }
+        return InstallRequestKey(scope: scope, requestID: uuid.uuidString.lowercased())
+    }
+
     private func resolveSource(_ request: InstallPackageRequest, digest: String, caller: Caller) async throws -> (InstallationRecord.Origin, String, ArtifactRegistry.Artifact?, String?) {
         if let toolchain = Self.toolchainID(request.artifactID) {
             guard caller == .app || caller.isEnvironment else {
@@ -166,25 +215,36 @@ actor InstallBridge {
             return (.environment, paths.dataFolder + "/Environment/Artifacts/" + request.artifactID + ".deb", nil, ManagedPackagePolicy.toolchainPrefix + toolchain)
         }
         if request.artifactID.hasPrefix("file:") {
-            guard caller == .app else { throw ApelinError(.denied, "only the app installs a file; the agent installs build artifacts") }
+            guard caller == .app else { throw ApelinError(.denied, "only the app installs a raw file path; the agent imports a package and installs its artifact ID") }
             let relative = String(request.artifactID.dropFirst(5))
             guard CanonicalPath.isPlainRelative(relative) else { throw ApelinError(.badRequest, "file: takes a path inside ~/Documents/wiki.qaq.apelin") }
             return (.file, paths.dataFolder + "/" + relative, nil, nil)
         }
-        guard let found = await artifacts.artifact(request.artifactID) else { throw ApelinError(.notFound, "no build produced artifact \(request.artifactID)") }
-        guard found.digest == digest else { throw ApelinError(.conflict, "artifact \(request.artifactID) is \(found.digest), not \(digest)") }
-        guard caller == .app || caller.isAgent else { throw ApelinError(.denied, "build artifacts are installed by the app or the agent") }
+        guard let found = await artifacts.artifact(request.artifactID) else { throw ApelinError(.notFound, "no registered artifact \(request.artifactID)") }
+        guard InstallDigest.normalized(found.digest) == digest else { throw ApelinError(.conflict, "artifact \(request.artifactID) is \(found.digest), not \(digest)") }
+        guard caller == .app || caller.isAgent else { throw ApelinError(.denied, "artifacts are installed by the app or the agent") }
+        if let imported = found.imported {
+            guard ArtifactRegistry.validID(found.artifactID),
+                  found.path == "Artifacts/" + found.artifactID + ".deb",
+                  imported.path == found.path, imported.artifactID == found.artifactID,
+                  InstallDigest.normalized(imported.digest) == digest,
+                  found.buildID == nil, found.packagingDigest == nil, imported.buildID == nil,
+                  found.packageID == imported.packageID, found.version == imported.version,
+                  !imported.version.isEmpty, !imported.architecture.isEmpty,
+                  imported.byteCount > 0, imported.byteCount <= Self.maximumPackageBytes
+            else { throw ApelinError(.denied, "the imported artifact record is invalid; import the package again") }
+            return (.file, paths.dataFolder + "/" + found.path, found, imported.packageID)
+        }
         return (.build, found.path, found, found.packageID)
     }
 
-    private func checkAgentInstall(artifact: ArtifactRegistry.Artifact?, session: String?) async throws {
-        guard let artifact else { throw ApelinError(.denied, "the agent installs build artifacts only") }
-        guard await approvals.mode(session: session).asks else { return }
-        guard let project = artifact.projectID, let packaging = artifact.packagingDigest else {
-            throw ApelinError(.denied, "approval required: the build recorded no packaging digest for \(artifact.artifactID), so the host cannot tell it matches the template")
-        }
-        guard try await approvals.allows(packaging, kind: .packaging, project: project) else {
-            throw ApelinError(.denied, "approval required: the packaging description \(packaging) of project \(project) changed since the template and was never approved")
+    private func checkAgentInstall(artifact: ArtifactRegistry.Artifact?, digest: String, session: String?) async throws {
+        guard let artifact, let session,
+              let entry = await AgentSessionTable.shared.entry(session),
+              let task = await registry.record(entry.task.taskID), !task.state.isTerminal,
+              await approvals.takeArtifactInstall(artifactID: artifact.artifactID, digest: digest, session: session)
+        else {
+            throw ApelinError(.denied, "approval required in every mode: installing this artifact needs the user's one-time approval of its exact ID and SHA-256 in this session")
         }
     }
 
@@ -617,13 +677,56 @@ actor InstallBridge {
         return hex
     }
 
+    static func checkArchitecture(_ architecture: String?, installRoot: String, dataFolder: String) throws {
+        // Home and the data folder are on the same side of the bootstrap boundary.
+        // Canonicalize both so /var and /private/var do not change the target.
+        let root = CanonicalPath.resolve(installRoot) ?? installRoot
+        let data = CanonicalPath.resolve(dataFolder) ?? dataFolder
+        let bootstrap = BuildBootstrap.resolve(installRoot: root, home: data)
+        let expected = bootstrap == .roothide ? "iphoneos-arm64e" : "iphoneos-arm64"
+        guard architecture == "all" || architecture == expected else {
+            throw ApelinError(.conflict, "incompatible package architecture \(architecture ?? "missing"): this \(bootstrap.rawValue) installation accepts \(expected) or all. Irisin remains authoritative for dependencies, conflicts and the final install transaction.")
+        }
+    }
+
     private func readControl(_ staged: URL) throws -> DebControlPeek.Control? {
         let fd = open(staged.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw ApelinError(.internal, "The package to install could not be found. Install it again.") }
         defer { close(fd) }
+        if let member = Self.unsupportedControlMember(descriptor: fd) {
+            throw ApelinError(.unavailable, "the host install backend does not support inspecting \(member). Artifact import may support this compression format, but this installation backend currently reads only control.tar, control.tar.gz and control.tar.xz; this is a backend capability limit, not a malformed or unsafe package. Nothing was submitted to Irisin.")
+        }
         do { return try DebControlPeek.read(descriptor: fd) }
         catch DebControlPeek.Failure.notADebian { throw ApelinError(.badRequest, "the artifact is not a Debian package") }
         catch { return nil }
+    }
+
+    /// Bounded ar-header scan only; DebControlPeek still validates/parses supported
+    /// members. Never use artifact metadata instead of inspecting the staged bytes.
+    static func unsupportedControlMember(descriptor: Int32) -> String? {
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_size >= 8 else { return nil }
+        var magic = [UInt8](repeating: 0, count: 8)
+        guard pread(descriptor, &magic, 8, 0) == 8, magic == Array("!<arch>\n".utf8) else { return nil }
+        var offset: off_t = 8
+        for _ in 0 ..< 1024 {
+            guard offset <= metadata.st_size - 60 else { return nil }
+            var header = [UInt8](repeating: 0, count: 60)
+            guard pread(descriptor, &header, 60, offset) == 60,
+                  header[58] == 96, header[59] == 10,
+                  let size = Int64(String(decoding: header[48 ..< 58], as: UTF8.self).trimmingCharacters(in: .whitespaces)),
+                  size >= 0, size <= Int64(metadata.st_size - offset - 60) else { return nil }
+            let raw = String(decoding: header[0 ..< 16], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            let member = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            if member.hasPrefix("control.tar") {
+                return ["control.tar", "control.tar.gz", "control.tar.xz"].contains(member) ? nil : member
+            }
+            let remaining = Int64(metadata.st_size - offset - 60)
+            let padded = size + (size & 1)
+            guard padded <= remaining else { return nil }
+            offset += 60 + off_t(padded)
+        }
+        return nil
     }
 
     static func toolchainID(_ artifactID: String) -> String? {

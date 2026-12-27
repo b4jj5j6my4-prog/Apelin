@@ -4,11 +4,11 @@ import ApelinProtocol
 import Foundation
 
 /// Serves `extensionList`, `projectCreate`, `projectCheck`, `projectRename`, `projectDelete`, and `buildStart`
-/// (emitting `stage`, `log`, `diagnostic`, `artifact`, and final `state` events). Resumed builds clear any prior
-/// artifact record and work directory and restart under the same task ID.
+/// (emitting `stage`, `log`, `diagnostic`, `artifactDiscovery`, `artifact`, and final `state` events).
+/// External commands are never replayed on resume; one project owns its output roots at a time.
 public final class BuildWorker: @unchecked Sendable {
     private static let emptyWorkspaceTemplateID = "wiki.qaq.apelin.workspace/empty"
-    private static let undeclaredWorkspaceBody = "workspace declares no build: add \"external\": {\"script\": \"<a project file>\"} to its apelin-project.json; the script writes one .deb into APELIN_PACKAGE_DIR"
+    private static let undeclaredWorkspaceBody = "workspace declares no build: add \"external\": {\"script\": \"<a project file>\"} to its apelin-project.json; the command may write packages into APELIN_PACKAGE_DIR or configured artifactDirectories"
 
     let installRoot: String
     let home: String
@@ -18,6 +18,7 @@ public final class BuildWorker: @unchecked Sendable {
     let extensionDirectory: URL
     private let lock = PthreadLock()
     private var running: [TaskID: BuildCancellation] = [:]
+    private var runningProjects: [String: TaskID] = [:]
 
     init(installRoot: String, home: String, registry: EnvironmentRegistry? = nil, extensionDirectory: URL? = nil) {
         self.installRoot = installRoot
@@ -46,6 +47,8 @@ public final class BuildWorker: @unchecked Sendable {
         case .projectCheck: return await WorkerMain.serve(ProjectCheckRequest.self, request) { try projectCheck($0) }
         case .projectRename: return await WorkerMain.serve(ProjectRenameRequest.self, request) { try ProjectMetadata.rename($0, in: dataFolder) }
         case .projectDelete: return await WorkerMain.serve(ProjectDeleteRequest.self, request) { try ProjectDeletion.delete($0, in: dataFolder) }
+        case .artifactImport: return await WorkerMain.serve(ArtifactImportRequest.self, request) { try PackageArtifacts.importPackage($0, store: store) }
+        case .artifactInspect: return await WorkerMain.serve(ArtifactInspectRequest.self, request) { try PackageArtifacts.inspect($0.artifactID, store: store) }
         case .buildStart:
             guard let taskID = request.taskID else {
                 return (.failure(request.request.requestID, ApelinError(.badRequest, "buildStart reaches apelin-build only as a task")), [])
@@ -149,44 +152,98 @@ public final class BuildWorker: @unchecked Sendable {
     // MARK: Builds
 
     func buildStart(_ request: BuildStartRequest, taskID: TaskID, resumed: Bool = false, emit: @escaping Emit) throws {
-        if resumed {
-            // The lost run may have registered its package before the host heard; this run writes its own.
-            try? FileManager.default.removeItem(at: ArtifactStore(store: store).url(of: taskID.rawValue))
+        let workspace = try? store.root(of: request.projectID)
+        let manifest = workspace.flatMap { Workspace.manifest(at: $0.root) }
+        if let approvedJSON = request.approvedExternalJSON {
+            // Compare parsed documents, not formatting; never echo approved values (they may be secrets).
+            guard let approved = try? StrictJSON.parse(Data(approvedJSON.utf8)),
+                  approved.objectValue != nil, let current = manifest?[ExternalBuildDeclaration.member], approved == current else {
+                throw ApelinError(.conflict, "external build configuration changed after approval; review and approve the current configuration before running")
+            }
         }
+        if resumed, manifest != nil {
+            throw ApelinError(.conflict, "external command was interrupted and cannot be resumed automatically; explicitly start a new build after inspecting its outputs")
+        }
+        // Use the resolved project root so folder-name aliases cannot acquire a second lease.
+        let projectKey = workspace.map { CanonicalPath.resolve($0.root.path) ?? $0.root.path } ?? request.projectID
+        let cancellation = BuildCancellation()
+        try lock.withLock {
+            guard runningProjects[projectKey] == nil, running[taskID] == nil else {
+                throw ApelinError(.conflict, "a build is already running for this project; wait for it to finish or cancel it first")
+            }
+            runningProjects[projectKey] = taskID
+            running[taskID] = cancellation
+        }
+        var handedOff = false
+        defer { if !handedOff { release(taskID, projectKey: projectKey) } }
         let configuration: ConfigurationName = request.configuration == .debug ? .debug : .release
         let target = request.bootstrap.map(Bootstrap.init)
         let store = store
-        if let (_, root) = try? store.root(of: request.projectID), let manifest = Workspace.manifest(at: root) {
+        if let (_, root) = workspace, let manifest {
             guard let declaration = try ExternalBuildDeclaration.read(manifest, root: root) else {
                 throw ApelinError(.badRequest, "this " + Self.undeclaredWorkspaceBody)
             }
-            let inputs = ExternalBuild.Inputs(buildID: taskID.rawValue, projectID: request.projectID, projectRoot: root, declaration: declaration, configuration: configuration, bootstrap: target ?? .resolve(installRoot: installRoot, home: home), workDirectory: store.workDirectory(projectID: request.projectID, buildID: taskID.rawValue), installRoot: installRoot, home: home)
-            run(taskID, emit: emit) { try ExternalBuild.run(inputs: inputs, store: store, reporter: $0, cancellation: $1) }
+            let work = store.workDirectory(projectID: request.projectID, buildID: taskID.rawValue)
+            let inputs = ExternalBuild.Inputs(buildID: taskID.rawValue, projectID: request.projectID, projectRoot: root, declaration: declaration, configuration: configuration, bootstrap: target ?? .resolve(installRoot: installRoot, home: home), workDirectory: work, installRoot: installRoot, home: home)
+            handedOff = true
+            run(taskID, projectKey: projectKey, cancellation: cancellation, emit: emit) { try ExternalBuild.run(inputs: inputs, store: store, reporter: $0, cancellation: $1) }
             return
         }
         var inputs = try BuildInputs.resolve(buildID: taskID.rawValue, projectID: request.projectID, configuration: configuration, store: store, catalog: catalog, registry: registry, installRoot: installRoot, home: home, bootstrap: target)
         inputs.approvedBuildDigest = request.approvedBuildDigest
         if resumed {
+            let artifacts = ArtifactStore(store: store)
+            for record in artifacts.all() where record.buildID == taskID.rawValue && record.projectID == request.projectID {
+                try? FileManager.default.removeItem(at: artifacts.url(of: record.artifactID))
+            }
             try? FileManager.default.removeItem(at: inputs.workDirectory)
         }
         let resolved = inputs
-        run(taskID, emit: emit) { try BuildService.build(inputs: resolved, store: store, reporter: $0, cancellation: $1).record }
+        handedOff = true
+        run(taskID, projectKey: projectKey, cancellation: cancellation, emit: emit) { [try BuildService.build(inputs: resolved, store: store, reporter: $0, cancellation: $1).record] }
     }
 
-    private func run(_ taskID: TaskID, emit: @escaping Emit, build: @escaping @Sendable (TaskReporter, BuildCancellation) throws -> ArtifactRecord) {
-        let cancellation = BuildCancellation()
-        lock.withLock { running[taskID] = cancellation }
+    private func release(_ taskID: TaskID, projectKey: String) {
+        lock.withLock {
+            if runningProjects[projectKey] == taskID {
+                runningProjects[projectKey] = nil
+                running[taskID] = nil
+            }
+        }
+    }
+
+    private func run(_ taskID: TaskID, projectKey: String, cancellation: BuildCancellation, emit: @escaping Emit, build: @escaping @Sendable (TaskReporter, BuildCancellation) throws -> [ArtifactRecord]) {
         let reporter = TaskReporter(taskID: taskID, emit: emit)
-        let emitTerminal: @Sendable (TaskState, String) -> Void = { emit(taskID, TaskEvent.stateKind, .object(["state": .string($0.rawValue), "message": .string($1)])) }
+        let terminal: @Sendable (JSONValue) -> Void = { [self] payload in
+            release(taskID, projectKey: projectKey)
+            emit(taskID, TaskEvent.stateKind, payload)
+        }
+        let emitTerminal: @Sendable (TaskState, String) -> Void = { terminal(.object(["state": .string($0.rawValue), "message": .string($1)])) }
         let thread = Thread { [self] in
-            defer { lock.withLock { running[taskID] = nil } }
             do {
-                let record = try build(reporter, cancellation)
-                let artifact = record.wireArtifact
-                emit(taskID, "artifact", try? JSONValue(encoding: artifact))
-                emit(taskID, TaskEvent.stateKind, .object([
-                    "state": .string(TaskState.succeeded.rawValue), "artifactID": .string(artifact.artifactID), "digest": .string(artifact.digest),
-                    "buildID": .string(record.buildID), "packageID": .string(artifact.packageID), "version": .string(artifact.version), "bootstrap": .string(record.bootstrap),
+                let records = try build(reporter, cancellation)
+                emit(taskID, "artifactDiscovery", .object([
+                    "status": .string("succeeded"), "count": .number(Double(records.count)),
+                    "artifactIDs": .array(records.map { .string($0.artifactID) }),
+                ]))
+                for record in records { emit(taskID, "artifact", try? JSONValue(encoding: record.wireArtifact)) }
+                var state: [String: JSONValue] = [
+                    "state": .string(TaskState.succeeded.rawValue), "buildID": .string(taskID.rawValue),
+                    "artifactIDs": .array(records.map { .string($0.artifactID) }),
+                ]
+                if records.count == 1, let record = records.first {
+                    state.merge([
+                        "artifactID": .string(record.artifactID), "digest": .string(record.digest),
+                        "packageID": .string(record.packageID), "version": .string(record.packageVersion), "bootstrap": .string(record.bootstrap),
+                    ]) { _, new in new }
+                }
+                terminal(.object(state))
+            } catch let failure as ExternalBuild.Failure {
+                if failure.category == "artifactDiscovery" {
+                    emit(taskID, "artifactDiscovery", .object(["status": .string("failed"), "category": .string(failure.category)]))
+                }
+                terminal(.object([
+                    "state": .string(TaskState.failed.rawValue), "message": .string(failure.description), "category": .string(failure.category),
                 ]))
             } catch is BuildCancelled {
                 emitTerminal(.cancelled, "the build was cancelled")

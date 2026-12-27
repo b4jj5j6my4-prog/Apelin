@@ -16,6 +16,7 @@ enum ApprovalDetail: Sendable, Hashable, Codable {
     case none
     case descriptionChanged(kind: DescriptionKind, digest: String, diff: String)
     case command(RunCodeInvocation), rootCommand(RunCodeInvocation)
+    case artifactInstall(artifactID: String, digest: String)
     case packageRemoval(installationID: String), packagePublish(PackagePublishApproval), packageRelease(PackageReleaseApproval)
     case gitPush(remote: String, branch: String?), forcePush(ForcePushApproval), squash(SquashApproval), gitSettings(summary: String), resetToRemote(ResetToRemoteApproval)
     case toolchainSetup(ToolchainSetupApproval), sdkImport(SDKImportApproval)
@@ -91,6 +92,9 @@ struct SkillChangeApproval: Sendable, Hashable, Codable {
 struct ExternalBuildApproval: Sendable, Hashable, Codable {
     var projectID, script, configuration: String
     var bootstrap: String?
+    /// Legacy wire field name; only sha256:<hex> of canonical external JSON.
+    /// Raw configuration, especially environment values, must not be persisted here.
+    var externalJSON: String?
 }
 
 struct ToolchainSetupApproval: Sendable, Hashable, Codable {

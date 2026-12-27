@@ -65,10 +65,12 @@ struct ProjectAndPackageToolsTests {
         _ = try await h.run(.projectBuild, ["configuration": "release", "bootstrap": "roothide"])
         let card = try #require(h.asked.last)
         #expect(!card.allowsSessionScope && card.reason.contains("Scripts/build.sh"))
-        await #expect(throws: ToolArgumentError.self) { _ = try await h.run(.packageInstall, ["artifact_id": "missing", "artifact_digest": "d"]) }
-        await h.digests.addArtifact("art-ext", packaging: "sha256:extpkg")
+        h.fake.fail(.artifactInspect, ApelinError(.notFound, "missing"))
+        await #expect(throws: ApelinError.self) { _ = try await h.run(.packageInstall, ["artifact_id": "missing", "artifact_digest": "d"]) }
+        h.fake.on(.artifactInspect, reply: PackageArtifact(artifactID: "art-ext", digest: "d", byteCount: 1, filename: "ext.deb", packageID: "com.example.ext", version: "1", architecture: "iphoneos-arm64e", sourceCategory: "manualImport", path: "/snapshot/ext.deb"))
         _ = try await h.run(.packageInstall, ["artifact_id": "art-ext", "artifact_digest": "d"])
         #expect(h.asked.count == 2)
+        #expect(h.asked.last?.detail == .artifactInstall(artifactID: "art-ext", digest: "d"))
     }
 
     @Test
@@ -142,14 +144,15 @@ struct ProjectAndPackageToolsTests {
 
     @Test
     func `app install emits relaunchHint with bundle id or safe fallback, skips tweaks and failures, and skills match`() async throws {
-        let h = try ToolHarness()
+        let h = try ToolHarness(decision: .approve(.once))
         defer { h.remove() }
+        h.fake.on(.artifactInspect, reply: PackageArtifact(artifactID: "artifact-1", digest: "deb-digest-1", byteCount: 1, filename: "app.deb", packageID: "local.apelin.demo", version: "1", architecture: "iphoneos-arm64e", sourceCategory: "internalBuild", buildID: "build-1", projectID: h.home.project.id, path: "/snapshot/app.deb"))
         let args: KWWKAI.JSONValue = ["artifact_id": "artifact-1", "artifact_digest": "deb-digest-1"]
         try h.home.write("apelin-project.json", Self.manifest(kind: "app"))
         try h.home.write("Resources/Info.plist", Self.plist("local.apelin.demo"))
         let ok = try await h.json(.packageInstall, args)
         let hint = try #require(ok["relaunchHint"] as? String)
-        #expect(h.asked.isEmpty && ok["succeeded"] as? Bool == true)
+        #expect(h.asked.count == 1 && ok["succeeded"] as? Bool == true)
         #expect(hint.contains("If local.apelin.demo is running, it still runs the previous build.") && hint.contains("icli app kill --force local.apelin.demo, then icli app launch local.apelin.demo") && hint.contains("shell_run as mobile"))
 
         let infoURL = h.home.projectURL.appendingPathComponent("Resources/Info.plist")

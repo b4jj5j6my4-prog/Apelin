@@ -5,6 +5,7 @@ public enum AgentToolName: String, Sendable, Hashable, Codable, CaseIterable {
     case shellRun = "shell_run"
     case sdkAnalyzeFramework = "apelin_sdk_analyze_framework", sdkReadHeader = "apelin_sdk_read_header"
     case projectBuild = "apelin_project_build", packageInstall = "apelin_package_install"
+    case artifactImport = "apelin_artifact_import", artifactInspect = "apelin_artifact_inspect", artifactList = "apelin_artifact_list"
     case packageRemove = "apelin_package_remove", packageList = "apelin_package_list"
     case packagePublish = "apelin_package_publish", packageRelease = "apelin_package_release"
     case deviceRespring = "apelin_device_respring", packageConfirmLoaded = "apelin_package_confirm_loaded"

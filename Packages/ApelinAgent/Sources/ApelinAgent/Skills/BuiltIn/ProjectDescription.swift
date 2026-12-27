@@ -26,11 +26,12 @@ extension BuiltInSkills {
           apelin_project_set_environment; never type a digest.
         - `displayName` and `autoName`: the name Apelin shows.
 
-        Only apelin_project_create writes `template` and `environment`, so a
-        description written from scratch lacks them: it does not build, and
-        no toolchain or SDK can be bound to it. Never rewrite a workspace
-        (`"kind": "workspace"`) as one: it builds with a script of its own
-        (the apelin-external-build skill).
+        Only apelin_project_create writes an internal description's template
+        and managed environment. Do not invent these to force an internal build.
+        A workspace (`"kind": "workspace"`) instead declares its own external
+        script, executable or shellCommand and optional managed environment
+        (apelin-external-build); configure it with file_edit. It can import an
+        existing package with apelin_artifact_import without any build.
 
         ## What it builds
         - `kind`: `tweak` (a `dylib` product and `package.tweakFilter`),

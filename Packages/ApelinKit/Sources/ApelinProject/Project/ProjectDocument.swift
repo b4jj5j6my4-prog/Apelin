@@ -201,7 +201,7 @@ public struct ProjectDocument: Codable, Sendable, Equatable {
     }
 
     public init(document: JSONDocument) throws {
-        self = try JSONDecoder().decode(ProjectDocument.self, from: JSONWriter.compact(document))
+        self = try JSONDecoder().decode(ProjectDocument.self, from: JSONWriter.compact(ProjectValidation.internalDescription(document)))
     }
 }
 

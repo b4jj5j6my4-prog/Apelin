@@ -141,7 +141,8 @@ struct HostClient: Sendable {
     }
 
     func install(artifactID: String, artifactDigest: String) async throws -> InstallResponse {
-        let handle = try await service.installPackage(artifactID: artifactID, digest: artifactDigest)
+        let request = InstallPackageRequest(artifactID: artifactID, digest: artifactDigest, requestID: UUID().uuidString.lowercased())
+        let handle = try await service.send(request)
         var result: InstallResult?, conflicts: [InstallConflict] = []
         let end = try await read(handle) { event in
             if event.kind == "result", let decoded = try? event.payload?.decode(InstallResult.self) {

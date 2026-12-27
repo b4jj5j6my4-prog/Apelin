@@ -23,13 +23,25 @@ struct ToolInvocation: Sendable, Equatable {
 struct ToolResult: Sendable, Equatable {
     var status: Int32
     var output: String
+    var terminationSignal: Int32? = nil
+}
+
+/// Safe launch context: never contains argv, PATH entries, or environment values.
+struct ToolLaunchFailure: Error, CustomStringConvertible, Sendable {
+    var operation: String
+    var code: Int32
+
+    var description: String {
+        "tool " + operation + " failed: " + String(cString: strerror(code)) + " (errno " + String(code) + ")"
+    }
 }
 
 /// Stops tools of one build: every child runs in its own process group; `cancel()` sends SIGTERM then SIGKILL after 2s.
 final class BuildCancellation: @unchecked Sendable {
     private let lock = PthreadLock()
     @objc private dynamic var cancelled = false
-    @objc private dynamic var timedOut = false
+    private var timeoutToken: UUID?
+    private var timedOut = false
     @objc private dynamic var groups: Set<pid_t> = []
 
     @objc dynamic var isCancelled: Bool {
@@ -69,19 +81,39 @@ final class BuildCancellation: @unchecked Sendable {
     }
 
     func withTimeout<T>(_ seconds: TimeInterval, failure: Error, body: () throws -> T) throws -> T {
+        try checkCancelled()
+        let token = UUID()
+        lock.withLock { timeoutToken = token; timedOut = false }
         let deadline = DispatchWorkItem { [self] in
-            lock.withLock { timedOut = true }
-            cancel()
+            // Invalidate under the same lock as completion: a late timer must not cancel the next tool.
+            let targets: Set<pid_t>? = lock.withLock {
+                guard timeoutToken == token, !cancelled else { return nil }
+                timedOut = true
+                cancelled = true
+                return groups
+            }
+            guard let targets else { return }
+            targets.forEach { killpg($0, SIGTERM) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
+                lock.withLock { groups.intersection(targets) }.forEach { killpg($0, SIGKILL) }
+            }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: deadline)
+        func finish() -> Bool {
+            lock.withLock {
+                timeoutToken = nil
+                return timedOut
+            }
+        }
         defer { deadline.cancel() }
         do {
             let result = try body()
-            guard !lock.withLock({ timedOut }) else { throw failure }
+            guard !finish() else { throw failure }
             try checkCancelled()
             return result
-        } catch is BuildCancelled where lock.withLock({ timedOut }) {
-            throw failure
+        } catch {
+            if finish() { throw failure }
+            throw error
         }
     }
 }
@@ -95,7 +127,10 @@ struct BuildCancelled: Error, CustomStringConvertible, Sendable {
 /// Runs one argv invocation via `posix_spawn` with `/dev/null` stdin, merged stdout/stderr pipe,
 /// `POSIX_SPAWN_CLOEXEC_DEFAULT`, and its own process group.
 enum ToolRunner {
-    static func run(_ invocation: ToolInvocation, cancellation: BuildCancellation, onLine: ((String) -> Void)? = nil) throws -> ToolResult {
+    static let outputLimit = 1 << 20
+    static let lineLimit = 64 << 10
+
+    static func run(_ invocation: ToolInvocation, cancellation: BuildCancellation, onLine: ((String) -> Void)? = nil, onData: ((Data) throws -> Void)? = nil) throws -> ToolResult {
         try cancellation.checkCancelled()
         var pipe: [Int32] = [0, 0]
         guard Darwin.pipe(&pipe) == 0 else { throw POSIXError(.EMFILE) }
@@ -108,9 +143,10 @@ enum ToolRunner {
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_adddup2(&actions, writeEnd, 1)
         posix_spawn_file_actions_adddup2(&actions, writeEnd, 2)
-        guard spawnAddChdir(&actions, invocation.workingDirectory) == 0 else {
+        let chdirStatus = spawnAddChdir(&actions, invocation.workingDirectory)
+        guard chdirStatus == 0 else {
             close(readEnd); close(writeEnd)
-            throw BuildFailure("cannot set the working directory of \(invocation.executable)")
+            throw ToolLaunchFailure(operation: "workingDirectory", code: chdirStatus)
         }
 
         var attributes: posix_spawnattr_t?
@@ -128,7 +164,7 @@ enum ToolRunner {
         close(writeEnd)
         guard status == 0 else {
             close(readEnd)
-            throw BuildFailure("could not start \(invocation.executable): \(String(cString: strerror(status)))")
+            throw ToolLaunchFailure(operation: "posix_spawn", code: status)
         }
         guard cancellation.register(pid) else {
             killpg(pid, SIGKILL); close(readEnd)
@@ -138,17 +174,32 @@ enum ToolRunner {
         }
         defer { cancellation.unregister(pid) }
 
+        var readFailure: Error?
         var collected = Data(), pending = Data(), buffer = [UInt8](repeating: 0, count: 16384)
         while true {
             let count = read(readEnd, &buffer, buffer.count)
             guard count >= 0 || errno != EINTR else { continue }
+            if count < 0 { readFailure = POSIXError(.EIO); killpg(pid, SIGKILL); break }
             guard count > 0 else { break }
-            collected.append(buffer, count: count)
+            let chunk = Data(buffer.prefix(count))
+            do { try onData?(chunk) } catch {
+                readFailure = error
+                killpg(pid, SIGKILL)
+                break
+            }
+            collected.append(chunk)
+            if collected.count > outputLimit { collected.removeFirst(collected.count - outputLimit) }
             if let onLine {
-                pending.append(buffer, count: count)
-                while let newline = pending.firstIndex(of: 0x0A) {
-                    onLine(String(decoding: pending[pending.startIndex ..< newline], as: UTF8.self))
-                    pending.removeSubrange(pending.startIndex ... newline)
+                pending.append(chunk)
+                while !pending.isEmpty {
+                    let newline = pending.firstIndex(of: 0x0A)
+                    if let newline, newline - pending.startIndex < lineLimit {
+                        onLine(String(decoding: pending[pending.startIndex ..< newline], as: UTF8.self))
+                        pending.removeSubrange(pending.startIndex ... newline)
+                    } else if pending.count >= lineLimit {
+                        onLine(String(decoding: pending.prefix(lineLimit), as: UTF8.self))
+                        pending.removeFirst(lineLimit)
+                    } else { break }
                 }
             }
         }
@@ -157,10 +208,15 @@ enum ToolRunner {
         }
         close(readEnd)
         var waitStatus: Int32 = 0
-        while waitpid(pid, &waitStatus, 0) < 0, errno == EINTR {}
+        var waited: pid_t
+        repeat { waited = waitpid(pid, &waitStatus, 0) } while waited < 0 && errno == EINTR
+        // A grandchild may have closed its pipes and ignored TERM after the group leader exited.
+        if cancellation.isCancelled { killpg(pid, SIGKILL) }
         try cancellation.checkCancelled()
+        guard waited == pid else { throw POSIXError(.ECHILD) }
+        if let readFailure { throw readFailure }
         let exitCode: Int32 = waitStatus & 0x7F == 0 ? (waitStatus >> 8) & 0xFF : 128 + (waitStatus & 0x7F)
-        return ToolResult(status: exitCode, output: String(decoding: collected, as: UTF8.self))
+        return ToolResult(status: exitCode, output: String(decoding: collected, as: UTF8.self), terminationSignal: waitStatus & 0x7F == 0 ? nil : waitStatus & 0x7F)
     }
 
     private static func withCStrings<R>(_ strings: [String], _ body: (UnsafePointer<UnsafeMutablePointer<CChar>?>) -> R) -> R {

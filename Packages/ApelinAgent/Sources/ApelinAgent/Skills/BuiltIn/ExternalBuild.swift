@@ -1,57 +1,68 @@
 extension BuiltInSkills {
     static let externalBuild = SkillDocument(
         name: "apelin-external-build",
-        description: "Building and installing a workspace (an imported repository) with its own tools: the build script Apelin runs, what it gets, the one package it writes, and how that package is installed.",
+        description: "Building a workspace with its own script, executable or shell command; configuring environment and artifact discovery through file_edit, importing existing packages, and installing exact registered snapshots.",
         body: """
         # Building a workspace
 
-        A workspace — an imported repository, or an empty project — keeps its
-        own way of building. Apelin runs one script of the project's and
-        installs the one package it writes; it does not compile, sign or
-        package for it.
+        A workspace keeps its repository's build system. Apelin can run its
+        declared external command and collect packages; it does not rewrite
+        the project as an internal build, compile, sign or package for it.
+        Existing packages need no build: import them as described below.
 
-        ## Declare the script
-        In `apelin-project.json` (Apelin's file, which git ignores), beside
-        what is already there:
-        ```json
-        "external": {"script": "apelin/build.sh", "interpreter": "sh", "arguments": []}
-        ```
-        - `script`: a file in the project. Use the repository's own build
-          script when it already does everything below; otherwise write a
-          short one, such as `apelin/build.sh`, that calls the repository's
-          build.
-        - `interpreter`: `sh` (the default), `bash`, `zsh`, `python3` or
-          `perl`, the bootstrap's own. `arguments`: at most 32, optional.
-        - Add no other member to `external`, and never change `projectID`,
-          `kind` or `buildSystem`.
+        ## Declare the command
+        Read apelin-project.json, then use file_edit to set its external object.
+        There is no separate tool-profile configuration RPC. Keep projectID,
+        kind and buildSystem unchanged; the UI build mode remains internal/external.
+        Declare exactly one command mode:
+        - Script: `"external": {"script":"Scripts/build.sh","interpreter":"sh","arguments":[]}`.
+          script is project-relative. interpreter is sh (default), bash, zsh,
+          python3 or perl. arguments is an optional array of at most 32 strings.
+        - Executable: `"external": {"executable":"make","arguments":["package"]}`.
+          A bare executable uses PATH; paths may be absolute or project-relative.
+          Arguments stay separate argv elements, not shell syntax.
+        - Shell: `"external": {"shellCommand":"make package && echo ready","shell":"sh"}`.
+          shell defaults to sh. Put all shell syntax in shellCommand; no arguments
+          or interpreter in this mode. Do not wrap executable arguments in shell syntax.
+        Optional members are name, workingDirectory (project-relative, default .),
+        environment (string map), inheritEnvironment (default true),
+        useManagedEnvironment (default false), timeoutSeconds (1...86400),
+        artifactDirectories (project-relative directories) and artifactPatterns
+        (filename globs, default ["*.deb"]). interpreter is only for script;
+        shell is only for shellCommand. The host validates the declaration.
+        Do not put API keys, passwords, tokens or other secrets in environment,
+        arguments or shellCommand. The legacy approval field externalJSON contains
+        only sha256:<hex> of the complete sorted external declaration, not raw JSON
+        or environment values. This binds configuration without saving those values
+        into approval events; it is not a secret store. UI and AI-facing logs must
+        not dump raw configuration: show environment names with values redacted.
+        The displayed script/command is still literal, so never embed credentials
+        in it. Build output can also expose secrets; do not print them.
 
-        ## What the script gets
-        It runs as mobile in the project root, with no input, for at most 30
-        minutes, and its output is the build log. Its environment:
-        - the prepared toolchain first on `PATH`, with `SDKROOT` and
-          `IPHONEOS_DEPLOYMENT_TARGET`, as shell_run has it: clang builds for
-          iOS without `-isysroot`; pass `-arch`.
-        - `APELIN_BUILD_ID`: the marker below.
-        - `APELIN_BOOTSTRAP`: `roothide` or `rootless`, the package's target.
-        - `APELIN_ARCHITECTURE`: the package's `Architecture`,
-          `iphoneos-arm64e` for roothide, `iphoneos-arm64` for rootless.
-        - `APELIN_PREFIX`: where package paths start, `/var/jb` for rootless
-          and empty for roothide.
-        - `APELIN_CONFIGURATION`: `debug` or `release`.
-        - `APELIN_PROJECT_ROOT`: the project's real path.
-        - `APELIN_PACKAGE_DIR`: an empty folder outside the project.
+        ## Environment and existing tools
+        By default the command uses the external environment, not a mandatory
+        Apelin toolchain/SDK binding. useManagedEnvironment opts into the prepared
+        managed environment. Missing tools are a real blocker: inspect the
+        declared command and reported environment, do not download anything
+        without asking. Preserve an existing Theos or other repository workflow
+        when its required tools are available; internal Objective-C limitations
+        do not apply to an external command. Do not invent an internal build.
+        A shell_run can diagnose the repository's own command; it does not register
+        the resulting package or create an Apelin build record.
 
-        Only the commands the environment section lists are there: no
-        Apple `xcrun`, and usually no `make` or `python3`. A Mac build script
-        is read and rewritten for what is here, never run as it is. The
-        script runs in the bootstrap's shell, whose paths on roothide are not
-        the compilers' (the apelin-bootstrap-paths skill): give clang relative paths.
+        apelin_project_build asks for approval of the complete external declaration
+        in every mode, including command arguments, environment and working directory.
+        The runner provides APELIN_BUILD_ID, APELIN_BOOTSTRAP,
+        APELIN_ARCHITECTURE, APELIN_PREFIX (empty on roothide),
+        APELIN_CONFIGURATION, APELIN_PROJECT_ROOT and APELIN_PACKAGE_DIR.
+        The command runs as mobile without interactive input, in workingDirectory,
+        and stdout/stderr become its build log. Inspect the repository before
+        launching a Mac-only command. Use relative compiler paths or the runtime
+        variables, never a resolved random jbroot path.
 
         ## Its first lines
-        Every path the script removes, moves or writes is built from these
-        variables, and an empty one turns it into `/`, which on roothide is
-        the bootstrap's root. So the script stops before anything else when
-        one is missing (a shell_run of it sets none of them):
+        For a script using Apelin's build directories, fail before touching a path
+        when a required variable is absent or empty:
         ```sh
         #!/bin/sh
         set -eu
@@ -62,65 +73,53 @@ extension BuiltInSkills {
         stage="$(mktemp -d "${TMPDIR:?}stage.XXXXXX")"
         trap 'rm -rf -- "${stage:?}"' EXIT
         ```
-        Every later `rm`, `mv` or `cp` over a path with a variable in it
-        spells it `${name:?}` too. Remove only inside `$stage` or
-        `$APELIN_PACKAGE_DIR`, never under `$APELIN_PREFIX` alone (empty on
-        roothide) or a path you built from a command's output without
-        checking it.
+        Every later remove, move or overwrite with a path variable checks it too
+        (`${name:?}`). Never remove under APELIN_PREFIX alone. Sign every Mach-O
+        before packaging (apelin-device-executables); the installer does not sign it.
 
-        ## What the script does
-        1. Compile with the toolchain: `arm64e` for roothide; `arm64` and
-           `arm64e` for rootless, joined with `lipo`. Give clang paths
-           relative to the project root. Define what a project build would
-           (`-DAPELIN_BOOTSTRAP_ROOTHIDE=1` or `-DAPELIN_BOOTSTRAP_ROOTLESS=1`
-           from `APELIN_BOOTSTRAP`, `-DAPELIN_PACKAGE_ID=…`) when the code
-           tests them, as the apelin-bootstrap-paths helper does.
-        2. Sign every Mach-O with `ldid -S` (`-S<entitlements.plist>` when it
-           needs entitlements: a command-line tool takes the
-           apelin-device-executables skill's `Tool.entitlements`, whose IOKit
-           classes the GPU and media frameworks need); unsigned code does not
-           load, and the installer signs nothing for you.
-        3. Lay the package out in a staging folder under the build's
-           `TMPDIR`: a tweak's dylib at
-           `$APELIN_PREFIX/Library/MobileSubstrate/DynamicLibraries/<Name>.dylib`
-           with its filter `<Name>.plist` beside it, a tool under
-           `$APELIN_PREFIX/usr/bin/`; and `DEBIAN/control` with the
-           repository's Package, Version, Name, Author, Description and
-           Depends, and `Architecture: $APELIN_ARCHITECTURE`. Add maintainer
-           scripts only when the repository has them, with its own tokens
-           already filled in. A link in the package is relative: on roothide
-           an absolute target resolves against the system.
-        4. Write exactly one `.deb` into `$APELIN_PACKAGE_DIR`, for example
-           `dpkg-deb -b --root-owner-group "$stage" "$APELIN_PACKAGE_DIR/"`
-           when the environment section lists dpkg-deb.
+        ## Collect or import packages
+        apelin_project_build runs the declared command, checks its exit status,
+        and discovers package outputs in APELIN_PACKAGE_DIR plus the declared
+        artifactDirectories, using artifactPatterns. Read the returned diagnostics
+        and artifact IDs/digests; do not assume a fixed filename or one package.
+        Inspect every candidate before deciding which single package to install.
+        For an existing .deb (user-provided or produced by the repository), use
+        apelin_artifact_import with its current-project-relative path. No FD,
+        absolute path or other project's path is accepted by the agent import tool.
+        The host validates and snapshots its bytes and returns PackageArtifact:
+        artifactID, digest, packageID/version/architecture, sourceCategory,
+        optional buildID/projectID, metadata and available. Import does not
+        install, claim a successful build, or manufacture debug symbols.
+        apelin_artifact_list lists registered artifacts from every source by
+        default; project optionally filters it. apelin_artifact_inspect checks
+        a specific ID's metadata and availability, including historical and
+        other projects' packages. Neither requires a current project build.
 
-        A tweak logs the marker `apelin_package_confirm_loaded` looks for from its
-        constructor: `ApelinLoaded <APELIN_BUILD_ID>` with `os_log`, under a
-        log whose subsystem is the package ID, as the tweak template does. Pass
-        the ID in at compile time, such as
-        `-DAPELIN_BUILD_ID="\\"$APELIN_BUILD_ID\\""`.
-
-        ## Then
-        `apelin_project_build` runs the script (in Strict mode it asks the user every time)
-        and answers the package's artifact ID and digest; `apelin_package_install`,
-        `apelin_package_confirm_loaded` and `apelin_package_remove` work as the
-        apelin-packaging-and-install skill describes. The first install asks the
-        user; it asks again only when the control file (but `Version`), a
-        maintainer script or an installed path changes. A package someone
-        installed on this device without Apelin is never replaced: never
-        rename the package to get past that, tell the user. Write how the
-        project builds into `AGENTS.md` once it works.
+        ## Install and verify
+        Pass the exact artifact ID and digest to apelin_package_install. Each
+        installation asks for one-time approval of those exact bytes in every
+        mode; a project packaging approval is not consent to another artifact.
+        The host stages and verifies bytes before Irisin's single-package
+        submitInstall. There is no authoritative installation plan, atomic batch,
+        independent upgrade operation or dependency resolver exposed here.
+        Sequential single-package calls are not a batch. Report backend failures
+        honestly; never claim a planned operation or dependency resolution ran.
+        Same-ID upgrades use that same install entry point; reserved/Essential
+        package protections remain. Do not rename a package to bypass a refusal.
+        apelin_package_list lists installation records, not available artifacts.
+        Use apelin_package_remove only for a record marked removable.
+        A build/install success is not a load or runtime test. Confirm a tweak
+        with apelin_package_confirm_loaded only when its build has the marker
+        `ApelinLoaded <APELIN_BUILD_ID>`; an imported package may have no marker
+        or matching dSYM. Do not invent either. Write verified build/run/test
+        instructions in AGENTS.md when setup works.
 
         ## Distribution
-        A workspace is distributed like any project: build
-        `configuration: release` once per bootstrap, and the script builds
-        for `APELIN_BOOTSTRAP` whatever this device runs. apelin_project_check_distribution
-        before it only says whether the script is declared; the release build
-        checks the package it writes and lists, among its diagnostics, an
-        identifier starting `local.apelin.`, a version this project already
-        packaged for that target, and a package other than the other
-        target's latest release. Fix those in the script or the repository,
-        never by renaming one target's package to pass as the other.
+        apelin_package_publish and apelin_package_release still require actual
+        release build records; an imported package is not a release build.
+        Build release once per intended bootstrap and inspect diagnostics first.
+        Do not infer that a command retargeted its output merely because a target
+        was requested. Never rename a package to masquerade as another architecture.
         """,
     )
 }

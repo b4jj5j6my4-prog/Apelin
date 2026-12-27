@@ -52,6 +52,14 @@ final class SessionHost: @unchecked Sendable {
         let restart = TaskResume(registry: registry) { [unowned self] record, request in
             guard let role = record.owner else { throw ApelinError(.internal, "task \(record.id) has no worker") }
             if record.kind == .build {
+                if let build = try? request.decode(BuildStartRequest.self),
+                   let project = try? AgentProjects.resolve(home: home, projectID: build.projectID, projectName: nil),
+                   let manifest = try? AgentProjects.readManifest(project.path + "/apelin-project.json"),
+                   manifest["buildSystem"]?.stringValue != "internal",
+                   manifest["kind"]?.stringValue == "workspace" || manifest["buildSystem"]?.stringValue == "external" {
+                    await registry.interrupt(record.id, message: "The external command was interrupted. Its artifacts and logs were kept; start another build explicitly after inspection.")
+                    return .success(request.requestID, TaskHandle(taskID: record.id, kind: .build))
+                }
                 await artifacts.forget(buildID: record.id)
             }
             return try await workers.worker(role, instance: record.ownerKey).call(request, descriptors: [], taskID: record.id, resumed: true).0

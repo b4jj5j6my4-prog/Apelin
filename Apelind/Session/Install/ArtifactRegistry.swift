@@ -15,9 +15,14 @@ actor ArtifactRegistry {
         var packagingDigest: String?
         var recordedAt: Date
         var packageFiles: [String]?
+        var sourceCategory: String? = nil
+        var imported: PackageArtifact? = nil
+        var architecture: String? = nil
+        var byteCount: Int64? = nil
     }
 
     static let maximumCount = 256
+    static let maximumImportedCount = 256
 
     private let file: URL
     private var artifacts: [Artifact] = []
@@ -47,12 +52,43 @@ actor ArtifactRegistry {
             packagingDigest: payload["packagingDigest"]?.stringValue,
             recordedAt: Date(),
             packageFiles: Self.packageFiles(payload["packageFiles"]),
+            sourceCategory: payload["sourceCategory"]?.stringValue,
+            architecture: payload["architecture"]?.stringValue,
+            byteCount: try? payload["byteCount"]?.decode(Int64.self)
         )
         artifacts.removeAll { $0.artifactID == artifactID }
         artifacts.append(artifact)
-        artifacts = Array(artifacts.suffix(Self.maximumCount))
+        let imports = artifacts.filter { $0.imported != nil }
+        let builds = artifacts.filter { $0.imported == nil }.suffix(Self.maximumCount)
+        artifacts = imports + builds
         save()
         return artifact
+    }
+
+    /// Imported artifacts retain their own identity and have no fabricated build ID.
+    func record(imported value: PackageArtifact) throws -> Artifact {
+        loadIfNeeded()
+        guard artifacts.filter({ $0.imported != nil && $0.artifactID != value.artifactID }).count < Self.maximumImportedCount else {
+            throw ApelinError(.conflict, "import registry is full; existing artifacts were not deleted")
+        }
+        guard Self.validID(value.artifactID), let digest = InstallDigest.normalized(value.digest),
+              value.path == "Artifacts/" + value.artifactID + ".deb" else {
+            throw ApelinError(.badRequest, "invalid imported artifact snapshot")
+        }
+        let artifact = Artifact(artifactID: value.artifactID, path: value.path, digest: digest,
+                                packageID: value.packageID, version: value.version, projectID: value.projectID,
+                                buildID: nil, packagingDigest: nil, recordedAt: value.createdAt,
+                                packageFiles: value.packageFiles, sourceCategory: value.sourceCategory, imported: value,
+                                architecture: value.architecture, byteCount: value.byteCount)
+        let updated = artifacts.filter { $0.artifactID != artifact.artifactID } + [artifact]
+        try writePrivateJSON(PreservedList(updated, unreadable: unreadable), to: file)
+        artifacts = updated
+        return artifact
+    }
+
+    func all(projectID: String? = nil) -> [Artifact] {
+        loadIfNeeded()
+        return artifacts.filter { projectID == nil || $0.projectID == projectID }.sorted { $0.recordedAt > $1.recordedAt }
     }
 
     func forget(buildID: TaskID) {

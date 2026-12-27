@@ -4,11 +4,14 @@
 
 import ApelinDebian
 import ArchiveKit
+import Darwin
 import Foundation
 
 public enum DebArchiveReader {
     public enum Source: Sendable {
         case path(String)
+        /// Caller owns the descriptor and keeps it open for the entire inspection.
+        case descriptor(Int32)
         case data(Data)
     }
 
@@ -101,6 +104,8 @@ public enum DebArchiveReader {
                 var result = Contents(members: [], controlFiles: [:], entries: [])
                 var seenPaths = Set<String>()
                 var controlSeen = false, dataSeen = false
+                var controlEntries = 0
+                var controlBytes: Int64 = 0
                 var header: OpaquePointer?
                 while true {
                     let status = archive_read_next_header(outer, &header)
@@ -109,6 +114,7 @@ public enum DebArchiveReader {
                     }
                     try check(status, outer)
                     let name = pathname(header)
+                    guard result.members.count < 4096 else { throw PackageFormatError.tooLarge("too many outer archive members") }
                     result.members.append(name)
                     if result.members.count == 1 {
                         guard name == "debian-binary" else {
@@ -145,7 +151,17 @@ public enum DebArchiveReader {
                                 continue
                             }
                             if isControl {
-                                if archive_entry_size(entry) <= controlMemberLimit, archive_entry_filetype(entry) == S_IFREG {
+                                controlEntries += 1
+                                let size = archive_entry_size(entry)
+                                guard controlEntries <= 4096, size >= 0, size <= controlMemberLimit,
+                                      controlBytes <= 16 * 1024 * 1024 - size else {
+                                    throw PackageFormatError.tooLarge("control archive exceeds inspection limits")
+                                }
+                                controlBytes += size
+                                if archive_entry_filetype(entry) == S_IFREG {
+                                    guard result.controlFiles[relative] == nil else {
+                                        throw PackageFormatError.notDebianPackage("duplicate control member")
+                                    }
                                     result.controlFiles[relative] = try readData(inner)
                                 }
                                 continue
@@ -207,6 +223,10 @@ public enum DebArchiveReader {
         switch source {
         case let .path(path):
             try check(archive_read_open_filename(outer, path, chunkSize), outer)
+            return try body(outer)
+        case let .descriptor(fd):
+            guard lseek(fd, 0, SEEK_SET) >= 0 else { throw PackageFormatError.archive("cannot seek package descriptor") }
+            try check(archive_read_open_fd(outer, fd, chunkSize), outer)
             return try body(outer)
         case let .data(data):
             return try data.withUnsafeBytes { bytes in
@@ -271,6 +291,9 @@ public enum DebArchiveReader {
             }
             if count == 0 {
                 break
+            }
+            guard output.count <= 16 * 1024 * 1024 - count else {
+                throw PackageFormatError.tooLarge("inspected member exceeds 16 MiB")
             }
             output.append(buffer, count: count)
         }

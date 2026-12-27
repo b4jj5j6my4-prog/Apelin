@@ -192,6 +192,12 @@ final class FakeHost: ApelinTransport, @unchecked Sendable {
             ("artifact", try? ApelinCore.JSONValue(encoding: BuildArtifact(artifactID: "artifact-1", digest: "deb-digest-1", packageID: "wiki.qaq.hello", version: "1.0", buildID: "build-1", path: "/tmp/hello.deb"))),
             stateEvent(.succeeded),
         ])
+        host.on(.artifactInspect, reply: PackageArtifact(
+            artifactID: "artifact-1", digest: "deb-digest-1", byteCount: 12, filename: "hello.deb",
+            packageID: "wiki.qaq.hello", version: "1.0", architecture: "iphoneos-arm64e",
+            sourceCategory: "manualImport", buildID: nil, path: "/tmp/hello.deb"
+        ))
+        host.on(.artifactList, reply: ArtifactListResponse(artifacts: []))
         host.onTask(.installPackage, kind: .install, taskID: "tx-1", events: [
             ("result", try? ApelinCore.JSONValue(encoding: InstallResult(installationID: "inst-1", transactionID: "tx-1", packageID: "wiki.qaq.hello", version: "1.0"))),
             stateEvent(.succeeded),

@@ -109,11 +109,8 @@ enum ManagedPackagePolicy {
                     : "\(packageID) is a protected system package, so a project cannot install it.",
             )
         }
-        guard let current, current.isInstalled else { return }
-        let ours = records.contains { $0.packageID == packageID && $0.status == .installed && $0.version == current.version }
-        guard ours else {
-            throw ApelinError(.conflict, "\(packageID) \(current.version) is already installed from another source. Remove it with your preferred package manager, then try again.")
-        }
+        // Irisin validates upgrades, dependencies and file ownership. The manager that
+        // installed this ID is not a reason to refuse replacing an ordinary package.
     }
 
     static func checkRemoval(_ record: InstallationRecord?, installed: [String: InstalledPackage], records: [InstallationRecord]) throws {

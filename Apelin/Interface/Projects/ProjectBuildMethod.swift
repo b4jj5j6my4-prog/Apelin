@@ -8,9 +8,12 @@ enum ProjectBuildMethod: Equatable {
 
     init(manifest: JSONValue) {
         let kind = manifest["kind"]?.stringValue
-        if kind == "workspace" || manifest["buildSystem"]?.stringValue == "external" {
-            self = manifest["external"]?["script"]?.stringValue?.isEmpty == false ? .script : .missingScript
-        } else if let kind, Self.buildableKinds.contains(kind), case .object? = manifest["build"] {
+        let mode = manifest["buildSystem"]?.stringValue
+        if mode == "external" || (mode == nil && kind == "workspace") {
+            let commands = ["script", "executable", "shellCommand"].filter { manifest["external"]?[$0] != nil }
+            let command = commands.first.flatMap { manifest["external"]?[$0]?.stringValue }
+            self = commands.count == 1 && command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? .script : .missingScript
+        } else if (mode == nil || mode == "internal"), let kind, Self.buildableKinds.contains(kind), case .object? = manifest["build"] {
             self = .description
         } else {
             self = .missingDescription

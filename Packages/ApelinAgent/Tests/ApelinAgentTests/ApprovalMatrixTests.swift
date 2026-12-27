@@ -35,9 +35,9 @@ struct ApprovalMatrixTests {
     }
 
     @Test
-    func `Relaxed allows local tools except gitResetToRemote, and leaving project denies in both modes`() {
+    func `Relaxed allows ordinary local tools except reset and install, and leaving project denies`() {
         defer { home.remove() }
-        for tool in AgentToolName.allCases where tool != .gitResetToRemote {
+        for tool in AgentToolName.allCases where tool != .gitResetToRemote && tool != .packageInstall {
             let facts = InvocationFacts(tool: .local(tool), command: tool == .shellRun ? .shell("rm -rf build; make") : nil, description: DescriptionState(digest: "x", baseline: .changed(diff: "")))
             #expect(verdict(.relaxed, facts) == .allow(.relaxed), "\(tool.rawValue)")
         }
@@ -157,9 +157,11 @@ struct ApprovalMatrixTests {
     func `digest rules, root shell_run, and approval fingerprints enforce exact bindings`() {
         defer { home.remove() }
         #expect(verdict(.confirm, InvocationFacts(tool: .local(.projectBuild), description: DescriptionState(digest: "t", baseline: .matchesTemplate))) == .allow(.templateMatch(digest: "t")))
-        #expect(verdict(.confirm, InvocationFacts(tool: .local(.packageInstall), description: DescriptionState(digest: "a", baseline: .approved))) == .allow(.digestApproved(digest: "a")))
-        if case .ask(_, .descriptionChanged(.packaging, "c", "+flag")) = verdict(.confirm, InvocationFacts(tool: .local(.packageInstall), description: DescriptionState(digest: "c", baseline: .changed(diff: "+flag")))) {} else {
-            Issue.record("a changed packaging description must ask, bound to its digest")
+        for mode in [ApprovalMode.confirm, .relaxed, .full] {
+            #expect(isDeny(verdict(mode, InvocationFacts(tool: .local(.packageInstall), description: DescriptionState(digest: "a", baseline: .approved)))))
+            if case .ask(_, .artifactInstall("a", "sha256:d")) = verdict(mode, InvocationFacts(tool: .local(.packageInstall), detail: .artifactInstall(artifactID: "a", digest: "sha256:d"))) {} else {
+                Issue.record("an exact artifact asks once in every mode")
+            }
         }
         #expect(isAsk(verdict(.confirm, InvocationFacts(tool: .local(.projectBuild)))))
 

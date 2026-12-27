@@ -65,6 +65,13 @@ struct ApprovalPolicy: Sendable, Hashable {
             guard case .resetToRemote = facts.detail else { return .ask(reason: "What this reset would discard could not be read.", detail: .none) }
             return Self.askDetail(facts)
         }
+        if case .local(.projectBuild) = facts.tool, case .externalBuild = facts.detail {
+            return Self.askDetail(facts)
+        }
+        if case .local(.packageInstall) = facts.tool {
+            guard case .artifactInstall = facts.detail else { return .deny("the exact package artifact could not be checked") }
+            return Self.askDetail(facts)
+        }
         guard mode == .confirm else { return .allow(.relaxed) }
 
         switch facts.tool {
@@ -113,11 +120,11 @@ struct ApprovalPolicy: Sendable, Hashable {
             case .script: "Scripts require approval each time they run."
             }
             return .ask(reason: reason, detail: .command(command))
-        case .projectBuild, .packageInstall:
-            if tool == .projectBuild, case .externalBuild = facts.detail {
+        case .projectBuild:
+            if case .externalBuild = facts.detail {
                 return Self.askDetail(facts)
             }
-            let kind: DescriptionKind = tool == .projectBuild ? .build : .packaging
+            let kind: DescriptionKind = .build
             guard let state = facts.description else { return .ask(reason: "The \(kind.rawValue) description could not be checked.", detail: .none) }
             switch state.baseline {
             case .matchesTemplate: return .allow(.templateMatch(digest: state.digest))
@@ -200,7 +207,8 @@ struct ApprovalPolicy: Sendable, Hashable {
         case let .packageRelease(rel):
             let (what, builds, pronoun, list) = packageSummary(rel.packages)
             return "Publishes \(what) on GitHub as the release \(rel.tag) of \(rel.repository), tagged at commit \(rel.commit.prefix(7)), as \(builds) made \(pronoun): \(list). Anyone who can see the repository can download \(pronoun), a source that indexes its releases offers \(pronoun) to everyone who adds it, and a release's files are never replaced. Each release needs your approval."
-        case let .externalBuild(b): return "Runs this workspace's own build script, \(b.script), as mobile with the prepared toolchain: it can run any code in the repository. Each build of a workspace needs your approval."
+        case let .externalBuild(b): return "Runs this workspace's external command, \(b.script), as mobile using its declared environment: it can run any code in the repository. Each build of a workspace needs your approval in every mode; the attached configuration digest binds arguments, environment, working directory and artifact discovery too. Environment values are not included in the approval payload."
+        case let .artifactInstall(id, digest): return "Installs the package snapshot \(id) with digest \(digest) through the system installer. Package scripts may change the device. This approval is for these exact bytes once, in every mode; it is not an installation plan or a batch transaction."
         case .packageRemoval:
             guard let removed = facts.removedPackage else { return "Removing a package requires your approval." }
             return "Removing \(removed.packageID) \(removed.version)\((removed.project ?? removed.projectID).map { ", installed by the project \($0)," } ?? "") requires your approval."

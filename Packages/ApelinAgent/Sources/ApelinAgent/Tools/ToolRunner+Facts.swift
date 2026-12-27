@@ -59,20 +59,27 @@ extension ToolRunner {
                     projectID: project.id, script: script,
                     configuration: arguments.argNonEmptyString("configuration") ?? "debug",
                     bootstrap: arguments.argNonEmptyString("bootstrap"),
+                    externalJSON: ProjectBuildSystem.externalJSON(in: root),
                 ))
             } else {
                 facts.description = try? await digests.state(of: .build, for: project)
             }
+        case .artifactImport:
+            facts.pathCheck = check { _ = try ArtifactTools.importPath(arguments.requireString("path"), in: root) }
         case .packageInstall:
-            if ProjectBuildSystem.read(in: root) == .external {
-                let artifact = try arguments.requireString("artifact_id")
-                guard let state = try? await digests.packagingState(ofArtifact: artifact, for: project) else {
-                    throw ToolArgumentError("No build of this workspace made a package \(artifact): build it again with apelin_project_build, then install the artifact that build answers.")
-                }
-                facts.description = state
-            } else {
-                facts.description = try? await digests.state(of: .packaging, for: project)
+            let id = try arguments.requireString("artifact_id")
+            let digest = try arguments.requireString("artifact_digest")
+            let artifact = try await artifactHost.inspectArtifact(artifactID: id)
+            guard artifact.artifactID == id, artifact.digest == digest else {
+                throw ToolArgumentError("The artifact ID or digest does not match apelin_artifact_inspect. Inspect it again; never substitute a build or project digest.")
             }
+            guard artifact.available else { throw ToolArgumentError("This package snapshot is no longer available; import it again or choose an available artifact.") }
+            if artifact.compatibility == "incompatibleArchitecture" {
+                throw ToolArgumentError("This package targets \(artifact.architecture), but the installation backend requires \(artifact.installationArchitecture ?? "another package architecture"). Choose a compatible package; installing a compiler toolchain does not change package compatibility. Static inspection is not an authoritative installation plan: the backend exposes no plan API.")
+            }
+            // Bind all installs to exact immutable bytes. No project description or historical
+            // packaging approval proves consent to an imported or cross-project artifact.
+            facts.detail = .artifactInstall(artifactID: id, digest: digest)
         case .packageRemove:
             let removal = try await removalToAsk(arguments)
             facts.detail = .packageRemoval(installationID: removal.installationID)

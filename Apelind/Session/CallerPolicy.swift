@@ -29,6 +29,7 @@ enum CallerPolicy {
         .extensionList, .projectCreate, .projectCheck, .projectRename, .projectDelete,
         .buildStart, .buildAttach, .buildCancel,
         .installPackage, .removePackage, .installationList, .respring, .approvalDigestState,
+        .artifactImport, .artifactInspect, .artifactList,
         .fileRead, .archiveExtract,
         .logStream, .crashList, .crashOpen, .crashSymbolicate,
         .confirmLoaded, .confirmLoadedAttach, .confirmLoadedCancel, .captureScreen, .readUITree, .uiAction,

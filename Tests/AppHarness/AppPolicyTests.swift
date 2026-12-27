@@ -233,5 +233,16 @@ func runOnboardingTests() {
     require([.object(["kind": .string("tweak")]), .object(["kind": .string("tweak"), "build": .null]), .object(["build": build]), .array([])]
         .allSatisfy { ProjectBuildMethod(manifest: $0) == .missingDescription })
     require(ProjectBuildMethod.script.canBuild && ProjectBuildMethod.description.blocker == nil && !ProjectBuildMethod.missingScript.canBuild && ProjectBuildMethod.missingScript.shortBlocker != nil)
+    for key in ["script", "executable", "shellCommand"] {
+        let external: JSONValue = .object([key: .string("tool name"), "useManagedEnvironment": .bool(false)])
+        require(ProjectBuildMethod(manifest: .object(["kind": .string("tweak"), "buildSystem": .string("external"), "build": build, "external": external])) == .script)
+        require(ProjectBuildMethod(manifest: .object(["kind": .string("tweak"), "buildSystem": .string("internal"), "build": build, "external": external])) == .description)
+        for invalid: JSONValue in [.string(""), .string(" \n\t"), .bool(true), .null] {
+            require(ProjectBuildMethod(manifest: .object(["kind": .string("workspace"), "external": .object([key: invalid])])) == .missingScript)
+        }
+    }
+    require(ProjectBuildMethod(manifest: .object(["kind": .string("workspace"), "buildSystem": .string("internal"), "external": script])) == .missingDescription)
+    require(ProjectBuildMethod(manifest: .object(["kind": .string("tweak"), "buildSystem": .string("unknown"), "build": build])) == .missingDescription)
+    require(ProjectBuildMethod(manifest: .object(["kind": .string("workspace"), "external": .object(["script": .string("build.sh"), "executable": .string("make")])])) == .missingScript)
     print("ok: Onboarding")
 }

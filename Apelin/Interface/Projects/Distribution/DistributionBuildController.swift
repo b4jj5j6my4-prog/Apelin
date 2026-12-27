@@ -35,14 +35,14 @@ final class DistributionBuildController: FormTableController {
     }
 
     private enum BuildPhase {
-        case running, succeeded(BuildArtifact), ended(TaskState, String)
+        case running, completed([BuildArtifact], selected: BuildArtifact?), ended(TaskState, String)
 
         var artifact: BuildArtifact? {
-            if case let .succeeded(a) = self {
-                a
-            } else {
-                nil
-            }
+            if case let .completed(_, selected) = self { selected } else { nil }
+        }
+
+        var commandSucceeded: Bool {
+            if case .completed = self { true } else { false }
         }
 
         var isRunning: Bool {
@@ -124,7 +124,7 @@ final class DistributionBuildController: FormTableController {
 
     @objc private dynamic func updateRows() {
         let finished = !phase.isRunning
-        let succeeded = phase.artifact != nil
+        let succeeded = phase.commandSucceeded
         let cancelled = if case .ended(.cancelled, _) = phase {
             true
         } else {
@@ -147,6 +147,30 @@ final class DistributionBuildController: FormTableController {
                 let isCancel = state == .cancelled
                 rows.append(.outcome(title: isCancel ? String(localized: "Stopped") : String(localized: "Failed"), detail: message, cancelled: isCancel))
             }
+            if case let .completed(artifacts, selected) = phase {
+                if artifacts.isEmpty {
+                    rows.append(.value("noPackages", title: String(localized: "Command completed successfully. No package artifacts were produced."), style: .stacked, textLines: 0))
+                } else {
+                    rows.append(.value("choosePackage", title: String(localized: "Select one package to distribute. Packages for another target remain unavailable here."), style: .stacked, textLines: 0))
+                    rows += artifacts.map { artifact in
+                        let compatible = artifact.bootstrap == target.rawValue
+                        let filename = artifact.path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? artifact.artifactID
+                        return .value(
+                            "artifact.\(artifact.artifactID)", title: filename,
+                            detail: "\(artifact.packageID)\n\(artifact.version) — \(artifact.bootstrap ?? artifact.architecture ?? String(localized: "Unavailable"))",
+                            style: .stacked, textLines: 0, detailLines: 0,
+                            accessory: selected?.artifactID == artifact.artifactID ? .checkmark : .none,
+                            enabled: compatible && !isPreparingPackage,
+                            onSelect: { [weak self] in
+                                guard let self, compatible, work == nil, !isPreparingPackage else { return }
+                                phase = .completed(artifacts, selected: artifact)
+                                updateNavigation()
+                                updateRows()
+                            },
+                        )
+                    }
+                }
+            }
             rows += findings.enumerated().map { DistributionAdvice.issueRow(id: "finding.\($0)", diagnostic: $1) }
             if !rows.isEmpty {
                 sections.append(FormSection("outcome", rows: rows))
@@ -159,10 +183,18 @@ final class DistributionBuildController: FormTableController {
         let running = work != nil
         navigationController?.isModalInPresentation = running
         navigationItem.hidesBackButton = running
-        let primary: UIBarButtonItem = running
-            ? .text(String(localized: "Stop")) { [weak self] in self?.work?.cancel() }
-            : phase.artifact != nil ? distributeButton : .text(String(localized: "Retry")) { [weak self] in self?.start() }
-        navigationItem.rightBarButtonItems = [primary, moreButton]
+        let primary: UIBarButtonItem?
+        if running {
+            primary = .text(String(localized: "Stop")) { [weak self] in self?.work?.cancel() }
+        } else if phase.artifact != nil {
+            primary = distributeButton
+        } else if phase.commandSucceeded {
+            // A successful command with no chosen package must never turn into a rebuild action.
+            primary = nil
+        } else {
+            primary = .text(String(localized: "Retry")) { [weak self] in self?.start() }
+        }
+        navigationItem.rightBarButtonItems = primary.map { [$0, moreButton] } ?? [moreButton]
     }
 
     @objc private dynamic func start() {
@@ -177,7 +209,8 @@ final class DistributionBuildController: FormTableController {
             do {
                 let id = try await DistributionProject.id(named: projectName)
                 try Task.checkCancellation()
-                phase = try await .succeeded(build(projectID: id))
+                let artifacts = try await build(projectID: id)
+                phase = .completed(artifacts, selected: nil)
                 StarPrompt.buildsCompleted(1, from: self)
             } catch is CancellationError {
                 phase = .ended(.cancelled, String(localized: "Distribution stopped. You can try again."))
@@ -192,10 +225,10 @@ final class DistributionBuildController: FormTableController {
         updateRows()
     }
 
-    private func build(projectID: String) async throws -> BuildArtifact {
+    private func build(projectID: String) async throws -> [BuildArtifact] {
         let handle = try await ApelinService.app.buildStart(projectID: projectID, configuration: .release, bootstrap: target)
         return try await withTaskCancellationHandler {
-            var artifact: BuildArtifact?
+            var artifacts: [BuildArtifact] = []
             var succeeded = false
             var failure: String?
             for try await event in ApelinService.app.events(of: handle) {
@@ -209,7 +242,9 @@ final class DistributionBuildController: FormTableController {
                     }
                 } else if event.kind == "artifact" {
                     // persisted-read: a live task event, not saved data
-                    artifact = try event.payload?.decode(BuildArtifact.self)
+                    if let artifact = try event.payload?.decode(BuildArtifact.self), !artifacts.contains(where: { $0.artifactID == artifact.artifactID }) {
+                        artifacts.append(artifact)
+                    }
                 } else if event.kind == "diagnostic", let finding = try? event.payload?.decode(ProjectDiagnostic.self), finding.code.hasPrefix("distribution.") {
                     findings.append(finding)
                 } else if event.kind == TaskEvent.stateKind {
@@ -218,12 +253,12 @@ final class DistributionBuildController: FormTableController {
                 }
             }
             try Task.checkCancellation()
-            guard succeeded, let artifact, artifact.bootstrap == target.rawValue else {
+            guard succeeded else {
                 throw ApelinError(.internal, failure ?? (method == .script
                         ? String(localized: "The package could not be built. Check the build script’s log and try again.")
                         : String(localized: "The package could not be built. Check the project’s build description and try again.")))
             }
-            return artifact
+            return artifacts
         } onCancel: { Task { try? await ApelinService.app.buildCancel(taskID: handle.taskID) } }
     }
 

@@ -12,6 +12,9 @@ public struct BuildArtifact: Codable, Sendable, Equatable {
     public var path: String?
     public var projectID: String?
     public var packageFiles: [String]?
+    public var architecture: String? = nil
+    public var byteCount: Int64? = nil
+    public var sourceCategory: String? = nil
     public static let maximumPackageFiles = 256
 
     public init(
@@ -62,6 +65,7 @@ public struct BuildStartRequest: OperationRequest {
     public var configuration: BuildConfiguration
     public var bootstrap: BuildBootstrap?
     public var approvedBuildDigest: String?
+    public var approvedExternalJSON: String? = nil
 
     public init(projectID: String, configuration: BuildConfiguration = .debug, bootstrap: BuildBootstrap? = nil, approvedBuildDigest: String? = nil) {
         self.projectID = projectID; self.configuration = configuration

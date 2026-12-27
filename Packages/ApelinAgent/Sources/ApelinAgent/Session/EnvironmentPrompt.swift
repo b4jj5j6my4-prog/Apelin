@@ -109,7 +109,7 @@ enum EnvironmentPrompt {
 
     private static func toolchainLines(_ inputs: Inputs, environment: DevelopmentEnvironment) -> [String] {
         let toolchains = inputs.registered.toolchains.sorted { $0.id < $1.id }
-        guard !toolchains.isEmpty else { return ["- Toolchains: none installed. Building needs one: the user sets it up in Settings ▸ Toolchains."] }
+        guard !toolchains.isEmpty else { return ["- Toolchains: none installed. Internal builds need one; external commands may use their own available toolchain. A managed toolchain is set up in Settings ▸ Toolchains."] }
         var lines = ["- Toolchains (each registered only after its installed tools passed the self-test; the user removes one in Settings ▸ Toolchains):"]
         for record in toolchains {
             var facts = ["Command Line Tools \(record.version)", languages(record)]
@@ -147,7 +147,7 @@ enum EnvironmentPrompt {
 
     private static func sdkLines(_ inputs: Inputs, environment: DevelopmentEnvironment) -> [String] {
         let sdks = inputs.registered.sdks
-        guard !sdks.isEmpty else { return ["- SDKs: none registered. Building needs one: the user imports it in Settings ▸ SDKs."] }
+        guard !sdks.isEmpty else { return ["- SDKs: none registered. Internal builds need one; an external command may supply its own SDK. A managed SDK is imported in Settings ▸ SDKs."] }
         let prepared = environment.toolchain?.record
         return ["- iPhoneOS SDKs (registered; the user removes one in Settings ▸ SDKs):"] + sdks.map { record in
             var marks: [String] = []
@@ -184,7 +184,7 @@ enum EnvironmentPrompt {
             line += " Not installed: " + missing.joined(separator: ", ") + "."
         }
         if found.contains("dpkg-deb") {
-            line += " dpkg-deb builds a package only inside a workspace's declared build script, which apelin_project_build runs; never build one with it yourself."
+            line += " dpkg-deb may be used by a workspace's own packaging workflow; register an existing output with apelin_artifact_import before installation."
         }
         return line + " The bootstrap's other commands are not macOS's (GNU sed, a different plutil): read a Mac build script's commands before running it, and say what is missing rather than looking for it."
     }
@@ -199,7 +199,7 @@ enum EnvironmentPrompt {
 
     private static func preparedLine(_ inputs: Inputs, environment: DevelopmentEnvironment) -> String {
         guard let toolchain = environment.toolchain else {
-            return "- shell_run has no Apelin compiler until a toolchain is installed. Do not search the device for one; ask the user to set one up."
+            return "- shell_run has no Apelin-managed compiler. An external command may use its existing declared toolchain; do not assume one exists or download one without asking."
         }
         guard environment.sdk != nil else {
             return "- shell_run has the prepared toolchain's tools first on PATH, but no SDK it reads is registered. Do not search for one; ask the user to import one."

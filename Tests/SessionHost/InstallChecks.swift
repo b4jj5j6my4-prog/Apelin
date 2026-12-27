@@ -37,14 +37,20 @@ func managedPackagesAndDebChecks() throws {
     for reserved in ["wiki.qaq.apelin", "wiki.qaq.apelin.dev.tweak", "wiki.qaq.irisin", "dpkg", "apt", "firmware", "gsc.ipad", "cy+cpu.arm64", "com.example.essential"] {
         expectError("install reserved \(reserved)", code: .denied) { try ManagedPackagePolicy.checkInstall(packageID: reserved, installed: installed, records: []) }
     }
+    for priority in ["required", "important"] {
+        let protected = InstalledPackage(packageID: "com.example.priority", version: "1", status: "install ok installed", essential: false, priority: priority)
+        expectError("install protected priority \(priority)", code: .denied) {
+            try ManagedPackagePolicy.checkInstall(packageID: protected.packageID, origin: .file, installed: [protected.packageID: protected], records: [])
+        }
+    }
     expectError("bad package ID", code: .badRequest) { try ManagedPackagePolicy.checkInstall(packageID: "Bad ID", installed: installed, records: []) }
-    expectError("overwrite foreign package", code: .conflict) { try ManagedPackagePolicy.checkInstall(packageID: "com.example.other", installed: installed, records: []) }
+    try ManagedPackagePolicy.checkInstall(packageID: "com.example.other", installed: installed, records: [])
     expectError("toolchain package from project", code: .denied) { try ManagedPackagePolicy.checkInstall(packageID: "wiki.qaq.apelin.toolchain.abc123", origin: .build, installed: [:], records: []) }
     let ours = record(package: "com.example.tweak", version: "1.0")
     try ManagedPackagePolicy.checkInstall(packageID: "com.example.new", installed: installed, records: [])
     try ManagedPackagePolicy.checkInstall(packageID: "com.example.gone", installed: installed, records: [])
     try ManagedPackagePolicy.checkInstall(packageID: "com.example.tweak", installed: installed, records: [ours])
-    expectError("upgrade after outside replacement", code: .conflict) { try ManagedPackagePolicy.checkInstall(packageID: "com.example.tweak", installed: installed, records: [record(package: "com.example.tweak", version: "0.9")]) }
+    try ManagedPackagePolicy.checkInstall(packageID: "com.example.tweak", installed: installed, records: [record(package: "com.example.tweak", version: "0.9")])
 
     try ManagedPackagePolicy.checkRemoval(ours, installed: installed, records: [ours])
     for (label, target, extra, code) in [
@@ -56,6 +62,18 @@ func managedPackagesAndDebChecks() throws {
         ("superseded record", record(package: "com.example.tweak", version: "1.0", created: Date(timeIntervalSinceNow: -60)), [ours], .conflict),
     ] {
         expectError("remove \(label)", code: code) { try ManagedPackagePolicy.checkRemoval(target, installed: installed, records: (target.map { [$0] } ?? []) + extra) }
+    }
+
+    let hideRoot = scratchPath + "/arch-check/jbroot"
+    let hideData = hideRoot + "/var/mobile/Documents/wiki.qaq.apelin"
+    let lessData = scratchPath + "/arch-check/home/Documents/wiki.qaq.apelin"
+    for (root, data, expected, wrong) in [(hideRoot, hideData, "iphoneos-arm64e", "iphoneos-arm64"), (hideRoot, lessData, "iphoneos-arm64", "iphoneos-arm64e")] {
+        try InstallBridge.checkArchitecture(expected, installRoot: root, dataFolder: data)
+        try InstallBridge.checkArchitecture("all", installRoot: root, dataFolder: data)
+        for arch in [wrong, "amd64", "iphoneos-arm", ""] {
+            expectError("incompatible architecture \(arch)", code: .conflict) { try InstallBridge.checkArchitecture(arch, installRoot: root, dataFolder: data) }
+        }
+        expectError("missing package architecture", code: .conflict) { try InstallBridge.checkArchitecture(nil, installRoot: root, dataFolder: data) }
     }
 
     // DebControlPeek (gzip, non-ar, smoke fixture, relations, negative ustar sizes).
@@ -98,6 +116,29 @@ func managedPackagesAndDebChecks() throws {
     check(bounded { DebControlPeek.controlFile(inTar: backwards) } == (true, nil) && bounded { DebControlPeek.controlFile(inTar: inverted) } == (true, nil) && negOutcome == (true, "unreadable"), "negative ustar sizes neither loop nor trap")
 }
 
+private final class GatedInstallService: InstallService, @unchecked Sendable {
+    let base: FakeIrisin
+    let entered = Gate()
+    let release = Gate()
+    init(base: FakeIrisin) { self.base = base }
+    func serviceInfo() async throws -> InstallServiceInfo {
+        entered.open()
+        await release.wait()
+        return try await base.serviceInfo()
+    }
+    func submitInstall(transaction: UUID, descriptor: Int32, sha256: String) async throws -> InstallTransactionStatus {
+        try await base.submitInstall(transaction: transaction, descriptor: descriptor, sha256: sha256)
+    }
+    func removePackage(transaction: UUID, packageID: String) async throws -> InstallTransactionStatus {
+        try await base.removePackage(transaction: transaction, packageID: packageID)
+    }
+    func respring(transaction: UUID) async throws -> InstallTransactionStatus { try await base.respring(transaction: transaction) }
+    func status(of transaction: UUID) async throws -> InstallTransactionStatus { try await base.status(of: transaction) }
+    func events(of transaction: UUID, after: UInt64) async throws -> (status: InstallTransactionStatus, events: [InstallTransactionEvent]) {
+        try await base.events(of: transaction, after: after)
+    }
+}
+
 func installBridgeAndConflictsChecks() async throws {
     // MARK: InstallBridge against FakeIrisin
 
@@ -137,6 +178,16 @@ func installBridgeAndConflictsChecks() async throws {
         makeDeb(at: artDir + "/toolchain-evil.deb", package: "bash", version: "9")
         let tcDigest = sha256(artDir + "/toolchain-abc123.deb")
         let agent = Caller.worker(.agent, instance: "s"); let envCaller = Caller.worker(.environment, instance: nil)
+        let agentSession = await AgentSessionTable.Entry(sessionID: "s", task: registry.create(kind: .agent, owner: .agent, ownerKey: "s"), project: ResolvedProject(id: "p-1", name: "Hello", path: data + "/Projects/Hello"), mode: .confirm, createdAt: Date())
+        await AgentSessionTable.shared.add(agentSession)
+        func approveInstall(_ id: String, _ digest: String, approvalID: String, sessionEntry: AgentSessionTable.Entry? = nil) async throws {
+            let entry = sessionEntry ?? agentSession
+            await registry.append(entry.task.taskID, kind: "approvalRequested", payload: .object([
+                "approvalID": .string(approvalID), "tool": .string(AgentToolName.packageInstall.rawValue),
+                "detail": .object(["artifactInstall": .object(["artifactID": .string(id), "digest": .string(digest)])]),
+            ]))
+            _ = try await AgentApprovals.relay(AgentApproveRequest(sessionID: entry.sessionID, approvalID: approvalID, decision: .approve), registry: registry, ledger: approvals, forward: { true }, accepted: { $0 })
+        }
 
         for (label, id, reqDigest, caller, code) in [
             ("wrong digest", "art-1", String(repeating: "e", count: 64), Caller.app, ApelinError.Code?.some(.conflict)),
@@ -144,7 +195,6 @@ func installBridgeAndConflictsChecks() async throws {
             ("agent file install", "file:Projects/Hello/.build/hello.deb", digest, agent, .denied),
             ("agent unapproved packaging", "art-1", "sha256:" + digest, agent, .denied),
             ("build worker install", "art-1", digest, .worker(.build, instance: "b"), .denied),
-            ("overwrite foreign", "file:foreign.deb", sha256(foreign), .app, .conflict),
             ("install core irisin", "file:core.deb", sha256(core), .app, .denied),
             ("symlink out of data folder", "file:linked.deb", sha256(scratchPath + "/peek.deb"), .app, nil),
             ("env installing build artifact", "art-1", digest, envCaller, .denied),
@@ -156,7 +206,10 @@ func installBridgeAndConflictsChecks() async throws {
 
         // Approved agent install.
         try await approvals.recordApproval(packaging, kind: .packaging, project: "p-1")
+        await expectErrorAsync("packaging approval is not install consent", code: .denied) { _ = try await runInstall("art-1", digest, caller: agent) }
+        try await approveInstall("art-1", "sha256:" + digest.uppercased(), approvalID: "install-exact")
         let batch = try await runInstall("art-1", "sha256:" + digest, caller: agent)
+        await expectErrorAsync("install approval spent", code: .denied) { _ = try await runInstall("art-1", digest, caller: agent) }
         let result = try batch.events.first { $0.kind == "result" }?.payload?.decode(InstallResult.self)
         let stored = await installations.record(result?.installationID ?? "")
         check(batch.state == .succeeded && batch.events.filter { $0.kind == "irisin" }.compactMap { $0.payload?["seq"]?.doubleValue } == [1, 2, 3, 4, 5] && result?.packageID == "com.example.hello" && result?.projectID == "p-1" && result?.artifactDigest == digest && stored?.status == .installed && stored?.receipt?.state == "succeeded" && stored?.transactionID == result?.transactionID && stored.map { UUID(uuidString: $0.transactionID) != nil && $0.transactionID == $0.transactionID.lowercased() } == true && ((try? FileManager.default.contentsOfDirectory(atPath: state.appendingPathComponent("staging").path))?.isEmpty ?? true), "approved agent install relays 1..5, records receipt & cleans staging")
@@ -250,6 +303,165 @@ func installBridgeAndConflictsChecks() async throws {
         let remNewer = try await waitForEnd(registry, install.remove(RemovePackageRequest(installationID: newer?.installationID ?? "-"), caller: lister))
         let goneList = try await install.list(InstallationListRequest(packageID: "com.example.hello"), caller: lister)
         check(remNewer.state == .succeeded && goneList.installations.isEmpty, "removed package disappears from list")
+
+        // Imported, historical and other-project artifacts share the same verified
+        // submission path. They do not acquire a build ID or packaging approval.
+        let snapshotFolder = data + "/Artifacts"
+        try FileManager.default.createDirectory(atPath: snapshotFolder, withIntermediateDirectories: true)
+        let snapshot = snapshotFolder + "/imported-1.deb"
+        makeDeb(at: snapshot, package: "com.example.foreign", version: "2")
+        let snapshotDigest = sha256(snapshot)
+        let imported = PackageArtifact(artifactID: "imported-1", digest: snapshotDigest,
+                                       byteCount: Int64((try Data(contentsOf: URL(fileURLWithPath: snapshot))).count),
+                                       filename: "foreign.deb", packageID: "com.example.foreign", version: "2",
+                                       architecture: "iphoneos-arm64e", sourceCategory: "manualImport",
+                                       projectID: "p-other", path: "Artifacts/imported-1.deb")
+        let registeredImport = try await artifacts.record(imported: imported)
+        let otherBuildTask = await registry.create(kind: .build, owner: .build, ownerKey: "other-project")
+        await artifacts.record(event: .object(["artifactID": .string("art-other"), "digest": .string(digest), "packageID": .string("com.example.hello"), "version": .string("1.0"), "path": .string(deb), "projectID": .string("p-other")]), buildID: otherBuildTask.taskID)
+        for mode: ApprovalMode in [.confirm, .relaxed, .full] {
+            let sid = "import-\(mode.rawValue)"
+            let entry = await AgentSessionTable.Entry(sessionID: sid, task: registry.create(kind: .agent, owner: .agent, ownerKey: sid), project: agentSession.project, mode: mode, createdAt: Date())
+            await AgentSessionTable.shared.add(entry); await approvals.setMode(mode, session: sid)
+            let caller = Caller.worker(.agent, instance: sid)
+            await expectErrorAsync("\(mode) import requires exact approval", code: .denied) { _ = try await runInstall("imported-1", snapshotDigest, caller: caller) }
+            try await approveInstall("imported-1", snapshotDigest, approvalID: "import-yes", sessionEntry: entry)
+            let before = irisin.lock.withLock { irisin.submissions }
+            let importedResult = try await installResult("imported-1", snapshotDigest, caller: caller)
+            let importedRecord = await installations.record(importedResult?.installationID ?? "")
+            check(importedRecord?.origin == .file && importedRecord?.buildID == nil && importedRecord?.packagingDigest == nil && importedRecord?.projectID == "p-other" && importedRecord?.packageID == "com.example.foreign" && irisin.lock.withLock { irisin.submissions } == before + 1, "\(mode) import uses Irisin and preserves file provenance across projects")
+            _ = try await AgentApprovals.relay(AgentApproveRequest(sessionID: sid, approvalID: "import-yes", decision: .approve), registry: registry, ledger: approvals, forward: { true }, accepted: { $0 })
+            await expectErrorAsync("\(mode) replay cannot mint install", code: .denied) { _ = try await runInstall("imported-1", snapshotDigest, caller: caller) }
+            // No current-project packaging or marker is needed for a historical build.
+            try await approveInstall("art-1", digest, approvalID: "history-yes", sessionEntry: entry)
+            let historical = try await installResult("art-1", digest, caller: caller)
+            check(historical?.buildID == buildTask.taskID.rawValue, "\(mode) exact approval installs historical build")
+            try await approveInstall("art-other", digest, approvalID: "other-project-yes", sessionEntry: entry)
+            let crossProject = try await installResult("art-other", digest, caller: caller)
+            check(crossProject?.projectID == "p-other" && crossProject?.buildID == otherBuildTask.taskID.rawValue, "\(mode) exact approval installs other-project build without project inference")
+        }
+
+        let submissions = irisin.lock.withLock { irisin.submissions }
+        let incompatiblePath = snapshotFolder + "/wrong-target.deb"
+        makeDeb(at: incompatiblePath, package: "com.example.wrongtarget", version: "1", fields: "Architecture: iphoneos-arm64\n")
+        var incompatible = imported
+        incompatible.artifactID = "wrong-target"; incompatible.path = "Artifacts/wrong-target.deb"
+        incompatible.packageID = "com.example.wrongtarget"; incompatible.version = "1"
+        incompatible.architecture = "iphoneos-arm64"; incompatible.digest = sha256(incompatiblePath)
+        incompatible.byteCount = Int64((try Data(contentsOf: URL(fileURLWithPath: incompatiblePath))).count)
+        _ = try await artifacts.record(imported: incompatible)
+        try await approveInstall(incompatible.artifactID, incompatible.digest, approvalID: "wrong-target", sessionEntry: remSess)
+        await expectErrorAsync("AI exact approval cannot bypass current target architecture", code: .conflict) {
+            _ = try await runInstall(incompatible.artifactID, incompatible.digest, caller: agent)
+        }
+        await expectErrorAsync("app raw file cannot bypass current target architecture", code: .conflict) {
+            _ = try await runInstall("file:Artifacts/wrong-target.deb", incompatible.digest, caller: .app)
+        }
+        for badPath in ["../foreign.deb", snapshot, "Artifacts/../foreign.deb"] {
+            var poisoned = registeredImport; poisoned.path = badPath
+            let poisonedFile = state.appendingPathComponent("poisoned-artifacts.json")
+            try JSONCoding.encode([poisoned]).write(to: poisonedFile)
+            let poisonedRegistry = ArtifactRegistry(file: poisonedFile)
+            let poisonedBridge = makeBridge(installRoot: base, dataFolder: data, state: state, service: irisin, registry: registry, artifacts: poisonedRegistry, installations: installations, packages: FakeDatabase(irisin: irisin), approvals: approvals)
+            await expectErrorAsync("import snapshot path must be exact relative path", code: .denied) {
+                _ = try await poisonedBridge.install(InstallPackageRequest(artifactID: imported.artifactID, digest: snapshotDigest), caller: .app)
+            }
+        }
+        for (label, package, version, architecture) in [
+            ("package", "com.example.wrong", "2", "iphoneos-arm64e"),
+            ("version", "com.example.foreign", "3", "iphoneos-arm64e"),
+            ("architecture", "com.example.foreign", "2", "iphoneos-arm64"),
+        ] {
+            var invalid = imported; invalid.packageID = package; invalid.version = version; invalid.architecture = architecture
+            _ = try await artifacts.record(imported: invalid)
+            await expectErrorAsync("import \(label) mismatch", code: .conflict) { _ = try await runInstall("imported-1", snapshotDigest, caller: .app) }
+        }
+        _ = try await artifacts.record(imported: imported)
+        let brokenBytes = arArchive([("debian-binary", Data("2.0\n".utf8)), ("control.tar.zst", Data([0, 1, 2]))])
+        try brokenBytes.write(to: URL(fileURLWithPath: snapshot))
+        await expectErrorAsync("import SHA changed after registration", code: .conflict) { _ = try await runInstall("imported-1", snapshotDigest, caller: .app) }
+        var unreadable = imported; unreadable.digest = sha256(snapshot)
+        _ = try await artifacts.record(imported: unreadable)
+        await expectErrorAsync("import control compression unsupported by backend", code: .unavailable) { _ = try await runInstall("imported-1", unreadable.digest, caller: .app) }
+        let unsupportedFD = open(snapshot, O_RDONLY); defer { close(unsupportedFD) }
+        check(InstallBridge.unsupportedControlMember(descriptor: unsupportedFD) == "control.tar.zst", "backend identifies unsupported control compression without trusting artifact fields")
+        let unreadableSupported = arArchive([("debian-binary", Data("2.0\n".utf8)), ("control.tar", Data([0, 1, 2]))])
+        try unreadableSupported.write(to: URL(fileURLWithPath: snapshot))
+        unreadable.digest = sha256(snapshot)
+        _ = try await artifacts.record(imported: unreadable)
+        await expectErrorAsync("import unreadable supported control never falls back to recorded package", code: .badRequest) { _ = try await runInstall("imported-1", unreadable.digest, caller: .app) }
+        check(irisin.lock.withLock { irisin.submissions } == submissions, "metadata or digest failure never submits to Irisin")
+        try await approveInstall("art-1", digest, approvalID: "ended-session", sessionEntry: remSess)
+        await registry.finish(remSess.task.taskID, .succeeded, message: "closed")
+        await expectErrorAsync("ended agent session cannot spend pending install", code: .denied) { _ = try await runInstall("art-1", digest, caller: agent) }
+    }
+
+    // MARK: Request-level idempotency, caller isolation and restart recovery
+
+    do {
+        let base = scratchPath + "/idempotent-install"
+        let data = base + "/home/Documents/wiki.qaq.apelin"
+        let state = URL(fileURLWithPath: base + "/state")
+        try FileManager.default.createDirectory(atPath: data, withIntermediateDirectories: true)
+        let deb = data + "/one.deb"; makeDeb(at: deb, package: "com.example.idempotent", version: "1")
+        let digest = sha256(deb)
+        let service = FakeIrisin(root: base)
+        let gated = GatedInstallService(base: service)
+        let registry = TaskRegistry(directory: state.appendingPathComponent("tasks")); await registry.load()
+        let installations = InstallationStore(directory: state.appendingPathComponent("installations"))
+        let artifacts = ArtifactRegistry(file: state.appendingPathComponent("artifacts.json"))
+        let approvals = ApprovalLedger(directory: state.appendingPathComponent("approvals"))
+        let bridge = makeBridge(installRoot: base, dataFolder: data, state: state, service: gated, registry: registry, artifacts: artifacts, installations: installations, packages: FakeDatabase(irisin: service), approvals: approvals)
+        let token = UUID().uuidString.lowercased()
+        let request = InstallPackageRequest(artifactID: "file:one.deb", digest: digest, requestID: token)
+        let legacy = try JSONCoding.decode(InstallPackageRequest.self, from: Data(#"{"artifactID":"file:one.deb","digest":"legacy"}"#.utf8))
+        let roundTrip = try JSONCoding.decode(InstallPackageRequest.self, from: JSONCoding.encode(request))
+        check(legacy.requestID == nil && roundTrip.requestID == token, "install request UUID is optional and round-trips without breaking old callers")
+        let first = Task { try await bridge.install(request, caller: .app) }
+        await gated.entered.wait()
+        await expectErrorAsync("in-progress duplicate does not start another install", code: .conflict) { _ = try await bridge.install(request, caller: .app) }
+        gated.release.open()
+        let firstHandle = try await first.value
+        let completed = try await waitForEnd(registry, firstHandle)
+        let beforeRetry = service.lock.withLock { service.submissions }
+        let duplicate = try await bridge.install(InstallPackageRequest(artifactID: request.artifactID, digest: "sha256:" + digest.uppercased(), requestID: token.uppercased()), caller: .app)
+        check(completed.state == .succeeded && duplicate.taskID == firstHandle.taskID && service.lock.withLock { service.submissions } == beforeRetry, "same normalized request returns original handle without resubmitting")
+        await expectErrorAsync("request token cannot substitute artifact", code: .conflict) { _ = try await bridge.install(InstallPackageRequest(artifactID: "file:other.deb", digest: digest, requestID: token), caller: .app) }
+        await expectErrorAsync("request token cannot substitute bytes", code: .conflict) { _ = try await bridge.install(InstallPackageRequest(artifactID: request.artifactID, digest: String(repeating: "f", count: 64), requestID: token), caller: .app) }
+        await expectErrorAsync("invalid request token", code: .badRequest) { _ = try await bridge.install(InstallPackageRequest(artifactID: request.artifactID, digest: digest, requestID: "not-a-uuid"), caller: .app) }
+        let restartedTasks = TaskRegistry(directory: state.appendingPathComponent("tasks")); await restartedTasks.load()
+        let restartedStore = InstallationStore(directory: state.appendingPathComponent("installations"))
+        let restarted = makeBridge(installRoot: base, dataFolder: data, state: state, service: service, registry: restartedTasks, installations: restartedStore, packages: FakeDatabase(irisin: service))
+        let restored = try await restarted.install(request, caller: .app)
+        check(restored.taskID == firstHandle.taskID && service.lock.withLock { service.submissions } == beforeRetry, "host restart recovers original request handle from installation record")
+
+        let build = await registry.create(kind: .build, owner: .build)
+        await artifacts.record(event: .object(["artifactID": .string("idempotent-art"), "digest": .string(digest), "packageID": .string("com.example.idempotent"), "version": .string("1"), "path": .string(deb)]), buildID: build.taskID)
+        for sid in ["idempotent-a", "idempotent-b"] {
+            let task = await registry.create(kind: .agent, owner: .agent, ownerKey: sid)
+            await AgentSessionTable.shared.add(.init(sessionID: sid, task: task, project: .init(id: "p", name: "P", path: data), mode: .full, createdAt: Date()))
+            _ = try await approvals.allowArtifactInstall(artifactID: "idempotent-art", digest: digest, approvalID: "one", session: sid)
+        }
+        let agentRequest = InstallPackageRequest(artifactID: "idempotent-art", digest: digest, requestID: token)
+        let agentA = try await bridge.install(agentRequest, caller: .worker(.agent, instance: "idempotent-a"))
+        _ = try await waitForEnd(registry, agentA)
+        let agentAgain = try await bridge.install(agentRequest, caller: .worker(.agent, instance: "idempotent-a"))
+        let agentB = try await bridge.install(agentRequest, caller: .worker(.agent, instance: "idempotent-b"))
+        _ = try await waitForEnd(registry, agentB)
+        check(agentA.taskID == agentAgain.taskID && agentA.taskID != agentB.taskID && agentA.taskID != firstHandle.taskID, "same token isolates app and agent sessions; agent retry needs no second install grant")
+        let failedToken = UUID().uuidString
+        let failedDeb = data + "/failed-idempotent.deb"; makeDeb(at: failedDeb, package: "com.example.idempotent-failed", version: "1")
+        service.lock.withLock { service.failNext = true }
+        let failedRequest = InstallPackageRequest(artifactID: "file:failed-idempotent.deb", digest: sha256(failedDeb), requestID: failedToken)
+        let failedHandle = try await bridge.install(failedRequest, caller: .app)
+        let failed = try await waitForEnd(registry, failedHandle)
+        let failedBefore = service.lock.withLock { service.submissions }
+        let failedAgain = try await bridge.install(failedRequest, caller: .app)
+        check(failed.state == .failed && failedAgain.taskID == failedHandle.taskID && service.lock.withLock { service.submissions } == failedBefore, "failed install retry returns failure task instead of repeating maintainer scripts")
+        let missingTasks = TaskRegistry(directory: state.appendingPathComponent("missing-tasks")); await missingTasks.load()
+        let missingBridge = makeBridge(installRoot: base, dataFolder: data, state: state, service: service, registry: missingTasks, installations: restartedStore, packages: FakeDatabase(irisin: service))
+        await expectErrorAsync("missing previous task fails closed", code: .conflict) { _ = try await missingBridge.install(request, caller: .app) }
+        check(service.lock.withLock { service.submissions } == failedBefore, "invalid or replayed requests never submit a second transaction")
     }
 
     // MARK: DpkgFileLists & InstallConflicts
@@ -414,7 +626,7 @@ func installServiceDiagnosisChecks() async throws {
     let holders = PackageDatabaseLock.holders(installRoot: root); let busy = PackageDatabaseLock.sentence(holders) ?? ""
     check(holders.count == 1 && holders.first?.pid == holder.processIdentifier && holders.first?.name?.hasPrefix("perl") == true && busy.contains("(process \(holder.processIdentifier))") && PackageDatabaseLock.sentence([.init(pid: 7, name: "dpkg-fill"), .init(pid: 8, name: nil)]) == "The package database is in use by dpkg-fill (process 7) and process 8. Wait for them to finish, then try again.", "lock holder detected and formatted")
 
-    let deb = data + "/locked.deb"; makeDeb(at: deb, package: "com.example.locked", version: "1.0")
+    let deb = data + "/locked.deb"; makeDeb(at: deb, package: "com.example.locked", version: "1.0", fields: "Architecture: iphoneos-arm64\n")
     let irisin = FakeIrisin(root: root); let installing = bridge(irisin, packages: FakeDatabase(irisin: irisin))
     let fail1 = "Installation stopped: Failure(errno: 35)"; irisin.lock.withLock { irisin.failNext = true; irisin.failNextText = fail1 }
     let b1 = try await waitForEnd(registry, installing.install(InstallPackageRequest(artifactID: "file:locked.deb", digest: sha256(deb)), caller: .app))

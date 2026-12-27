@@ -60,7 +60,7 @@ struct PromptState: Equatable {
         var changes: [(source: Source, text: String)] = []
         if buildSystem != old.buildSystem {
             let note = buildSystem == .external
-                ? "build system: this project is now a workspace with its own build script (the apelin-external-build skill)."
+                ? "build system: this project is now a workspace with its own external command (the apelin-external-build skill)."
                 : "build system: this project now builds from its apelin-project.json description."
             changes.append((.buildSystem, note))
         }
