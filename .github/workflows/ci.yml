@@ -161,7 +161,26 @@ jobs:
       # (their templates built with the iPhoneOS SDK first) and the agent
       # tool extensions, each read back and verified.
       - name: Build, package and verify the IDE and every extension
-        run: make deb-all CONFIGURATION=Release SKIP_HARNESS=1 DERIVED_DATA="$DERIVED_DATA" BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          make deb-all CONFIGURATION=Release SKIP_HARNESS=1 DERIVED_DATA="$DERIVED_DATA" BUILD_NUMBER="$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/apelin-package-build.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            python3 -I -B Scripts/annotate-build-failure.py "$RUNNER_TEMP/apelin-package-build.log"
+          fi
+          exit "$status"
+
+      - name: Keep package build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-build-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apelin-package-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # Both flavours package the one build, and neither strip nor ldid touches
       # LC_UUID, so one set of dSYMs matches every shipped binary.
