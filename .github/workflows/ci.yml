@@ -1,7 +1,7 @@
-# Pushes and pull requests: test on the host and on an old iOS runtime, and in
-# parallel build and package the IDE and every extension (the four development
+# Pushes and pull requests: run host tests, then build/package, then old-runtime
+# checks. Request only one hosted runner per run at a time. Package the four development
 # extensions, the agent tool extensions and the GPL assembler's
-# corresponding-source archive), keeping them for thirty days. Nothing is
+# corresponding-source archive, keeping them for thirty days. Nothing is
 # published from here: a tag publishes, through `release.yml`, the
 # packages of its commit's run, once that run has passed.
 name: CI
@@ -28,7 +28,7 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
   HOMEBREW_NO_ANALYTICS: "1"
 
-# Both jobs run on the Xcode 27 image, the one with the iOS 27.1 SDK the
+# All jobs run on the Xcode 27 image, the one with the iOS 27.1 SDK the
 # packages are linked against (`IOS_SDK_TIER` in the Makefile: the tier an
 # iPhone Duo runs edge to edge, with vertical bars). Its default Xcode may be
 # newer than 27.1, so 27.1 is named rather than the newest found.
@@ -88,6 +88,7 @@ jobs:
   # The runtime is kept between runs: its first download is 5.4 GB.
   old-runtime:
     name: Old iOS runtime
+    needs: build
     runs-on: xcode-27
     timeout-minutes: 45
 
@@ -123,6 +124,7 @@ jobs:
 
   build:
     name: Build and verify Debian packages
+    needs: test
     runs-on: xcode-27
     timeout-minutes: 90
 
@@ -156,7 +158,7 @@ jobs:
             brew install "${formulae[@]}"
           fi
 
-      # The harness runs in the job beside this one. deb-all packages the IDE
+      # The harness passed in the preceding job. deb-all packages the IDE
       # for both flavours, then every extension: the development extensions
       # (their templates built with the iPhoneOS SDK first) and the agent
       # tool extensions, each read back and verified.
